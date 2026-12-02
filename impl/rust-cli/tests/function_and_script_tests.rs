@@ -171,8 +171,11 @@ fn test_function_that_fails_pops_its_frame() -> Result<()> {
     state.set_variable("X", "global");
     state.set_positional_params(vec!["outer_arg".to_string()]);
 
-    // `inner` fails: the parent of the directory does not exist
-    let inner_cmd = parse_command("inner() { local X=inner_val; mkdir no/such/parent/dir; }")?;
+    // `inner` makes a marker, then fails: the parent of the directory does
+    // not exist. The marker shows the body ran, so the call did not fail
+    // before it got there.
+    let inner_cmd =
+        parse_command("inner() { local X=inner_val; mkdir inner_ran; mkdir no/such/parent/dir; }")?;
     inner_cmd.execute(&mut state)?;
     let outer_cmd = parse_command("outer() { local X=outer_val; inner inner_arg; }")?;
     outer_cmd.execute(&mut state)?;
@@ -184,6 +187,10 @@ fn test_function_that_fails_pops_its_frame() -> Result<()> {
     assert!(
         matches!(result, ExecutionResult::ExternalCommand { exit_code: 1 }),
         "{result:?}"
+    );
+    assert!(
+        temp.path().join("inner_ran").is_dir(),
+        "inner should make its marker before the mkdir that fails"
     );
 
     // Both frames are gone, and the caller has its own values back
