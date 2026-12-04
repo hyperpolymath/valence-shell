@@ -8,7 +8,7 @@ denojs = "latest"
 # Package managers
 pnpm = "latest"
 cargo = "latest"
-go-task = "latest"
+just = "latest"
 
 # Formatting & Linting
 shfmt = "latest"
@@ -31,7 +31,6 @@ gnu-grep = "latest"
 
 # Task runner alias
 [alias]
-task = "go-task"
 
 # Runnable commands (the [alias] table is for tool-version aliases only)
 [tasks.build]
