@@ -70,15 +70,16 @@ pub enum ExecutionResult {
     Return { exit_code: i32 },
 }
 
-impl ExecutableCommand for Command {
-    fn execute(&self, state: &mut ShellState) -> Result<ExecutionResult> {
-        // Safe point: collect the background jobs that have ended, and
-        // release their process substitutions, before the next command runs.
-        state.reap_jobs();
+impl Command {
+    /// Run the command itself. A failure can come back as an error here;
+    /// [`ExecutableCommand::execute`] turns it into a failed status.
+    fn run(&self, state: &mut ShellState) -> Result<ExecutionResult> {
         match self {
             // Filesystem operations (reversible)
             Command::Mkdir { path, redirects } => {
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_path) = expand_operand("mkdir", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::mkdir(state, &expanded_path, false)?;
                 } else {
@@ -90,7 +91,9 @@ impl ExecutableCommand for Command {
             }
 
             Command::Rmdir { path, redirects } => {
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_path) = expand_operand("rmdir", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::rmdir(state, &expanded_path, false)?;
                 } else {
@@ -102,7 +105,9 @@ impl ExecutableCommand for Command {
             }
 
             Command::Touch { path, redirects } => {
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_path) = expand_operand("touch", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::touch(state, &expanded_path, false)?;
                 } else {
@@ -114,7 +119,9 @@ impl ExecutableCommand for Command {
             }
 
             Command::Rm { path, redirects } => {
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_path) = expand_operand("rm", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::rm(state, &expanded_path, false)?;
                 } else {
@@ -130,7 +137,9 @@ impl ExecutableCommand for Command {
                 force,
                 redirects,
             } => {
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_path) = expand_operand("obliterate", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::secure_deletion::obliterate_path(
                         state,
@@ -151,8 +160,12 @@ impl ExecutableCommand for Command {
                 dst,
                 redirects,
             } => {
-                let expanded_src = crate::parser::expand_variables(src, state);
-                let expanded_dst = crate::parser::expand_variables(dst, state);
+                let Some(expanded_src) = expand_operand("cp", src, state) else {
+                    return Ok(REFUSED);
+                };
+                let Some(expanded_dst) = expand_operand("cp", dst, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::cp(state, &expanded_src, &expanded_dst, false)?;
                 } else {
@@ -168,8 +181,12 @@ impl ExecutableCommand for Command {
                 dst,
                 redirects,
             } => {
-                let expanded_src = crate::parser::expand_variables(src, state);
-                let expanded_dst = crate::parser::expand_variables(dst, state);
+                let Some(expanded_src) = expand_operand("mv", src, state) else {
+                    return Ok(REFUSED);
+                };
+                let Some(expanded_dst) = expand_operand("mv", dst, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::mv(state, &expanded_src, &expanded_dst, false)?;
                 } else {
@@ -185,8 +202,12 @@ impl ExecutableCommand for Command {
                 link,
                 redirects,
             } => {
-                let expanded_target = crate::parser::expand_variables(target, state);
-                let expanded_link = crate::parser::expand_variables(link, state);
+                let Some(expanded_target) = expand_operand("ln", target, state) else {
+                    return Ok(REFUSED);
+                };
+                let Some(expanded_link) = expand_operand("ln", link, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::symlink(state, &expanded_target, &expanded_link, false)?;
                 } else {
@@ -202,8 +223,21 @@ impl ExecutableCommand for Command {
                 path,
                 redirects,
             } => {
+                // The mode may start with `-` (`chmod -x f`); only an option
+                // spelling that an expansion produced is refused.
                 let expanded_mode = crate::parser::expand_variables(mode, state);
-                let expanded_path = crate::parser::expand_variables(path, state);
+                if crate::parser::is_chmod_option(&expanded_mode)
+                    && !crate::parser::is_chmod_option(mode)
+                {
+                    eprintln!(
+                        "vsh: chmod: '{mode}' expands to '{expanded_mode}', an option the \
+                         built-in chmod does not handle; nothing was done"
+                    );
+                    return Ok(REFUSED);
+                }
+                let Some(expanded_path) = expand_operand("chmod", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::chmod(state, &expanded_mode, &expanded_path, false)?;
                 } else {
@@ -220,8 +254,12 @@ impl ExecutableCommand for Command {
                 path,
                 redirects,
             } => {
-                let expanded_owner = crate::parser::expand_variables(owner, state);
-                let expanded_path = crate::parser::expand_variables(path, state);
+                let Some(expanded_owner) = expand_operand("chown", owner, state) else {
+                    return Ok(REFUSED);
+                };
+                let Some(expanded_path) = expand_operand("chown", path, state) else {
+                    return Ok(REFUSED);
+                };
                 if redirects.is_empty() {
                     commands::chown(state, &expanded_owner, &expanded_path, false)?;
                 } else {
@@ -281,15 +319,78 @@ impl ExecutableCommand for Command {
                 Ok(ExecutionResult::Success)
             }
 
+            Command::Help { topic, redirects } => {
+                let topic = topic
+                    .as_ref()
+                    .map(|t| crate::parser::expand_variables(t, state));
+                let show =
+                    || crate::help::display_help(topic.as_deref(), crate::help::HelpTier::Verbose);
+                if redirects.is_empty() {
+                    show()?;
+                } else {
+                    // `help mkdir > file`: the redirection was parsed and
+                    // then dropped, so the text went to the terminal.
+                    redirection::capture_and_redirect(redirects, state, |_| show())?;
+                }
+                Ok(ExecutionResult::Success)
+            }
+
+            // A built-in that does not take what it was given: say so,
+            // do nothing, and fail like any other command that fails.
+            Command::Refused { message } => {
+                eprintln!("vsh: {message}");
+                Ok(REFUSED)
+            }
+
             // Exit commands
-            Command::Exit | Command::Quit => Ok(ExecutionResult::Exit),
+            Command::Exit { code, too_many } => {
+                // A status that is not a number comes first: status 2, and
+                // the shell ends, whatever else was given (bash and dash).
+                let status = match code {
+                    Some(code) => {
+                        let text = crate::parser::expand_variables(code, state);
+                        match text.trim().parse::<i64>() {
+                            // Only the low eight bits reach the caller (POSIX).
+                            Ok(status) => Some((status & 0xFF) as i32),
+                            Err(_) => {
+                                eprintln!("vsh: exit: {}: numeric argument required", text);
+                                state.last_exit_code = 2;
+                                return Ok(ExecutionResult::Exit);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                // More than one operand is an error. A shell that is running
+                // a script stops there with status 1, as bash does. A shell a
+                // person is typing into reports it and stays open.
+                if *too_many {
+                    eprintln!("vsh: exit: too many arguments");
+                    state.last_exit_code = 1;
+                    return Ok(if state.interactive {
+                        ExecutionResult::ExternalCommand { exit_code: 1 }
+                    } else {
+                        ExecutionResult::Exit
+                    });
+                }
+                // `exit` alone keeps the status of the last command.
+                if let Some(status) = status {
+                    state.last_exit_code = status;
+                }
+                Ok(ExecutionResult::Exit)
+            }
+            Command::Quit => Ok(ExecutionResult::Exit),
 
             // Navigation (built-ins but not reversible)
             Command::Ls { path, redirects } => {
                 // Expand variables in path
-                let expanded_path = path
-                    .as_ref()
-                    .map(|p| crate::parser::expand_variables(p, state));
+                let expanded_path = match path {
+                    Some(p) => match expand_operand("ls", p, state) {
+                        Some(expanded) => Some(expanded),
+                        None => return Ok(REFUSED),
+                    },
+                    None => None,
+                };
 
                 if redirects.is_empty() {
                     // Direct output to terminal
@@ -364,9 +465,13 @@ impl ExecutableCommand for Command {
                 use std::path::PathBuf;
 
                 // Expand variables in path first
-                let expanded_path = path
-                    .as_ref()
-                    .map(|p| crate::parser::expand_variables(p, state));
+                let expanded_path = match path {
+                    Some(p) => match expand_operand("cd", p, state) {
+                        Some(expanded) => Some(expanded),
+                        None => return Ok(REFUSED),
+                    },
+                    None => None,
+                };
 
                 let target = if let Some(ref p) = expanded_path {
                     if p == "-" {
@@ -447,12 +552,14 @@ impl ExecutableCommand for Command {
                     .map(|arg| crate::parser::expand_variables(arg, state))
                     .collect();
 
+                // The parser has already checked for the closing `]` and
+                // removed it, so the arguments are a plain `test` expression.
                 let exit_code = if redirects.is_empty() {
-                    crate::test_command::execute_test(&expanded_args, true)?
+                    crate::test_command::execute_test(&expanded_args, false)?
                 } else {
                     let mut code = 0;
                     redirection::capture_and_redirect(redirects, state, |_s| {
-                        code = crate::test_command::execute_test(&expanded_args, true)?;
+                        code = crate::test_command::execute_test(&expanded_args, false)?;
                         Ok(())
                     })?;
                     code
@@ -493,49 +600,47 @@ impl ExecutableCommand for Command {
                 // Expand program name (no process substitutions in program name)
                 let expanded_program = crate::parser::expand_with_command_sub(program, state)?;
 
-                // Word expansion: variables, substitutions, braces, globs and
-                // quote removal. A failed expansion (for example a glob that
-                // reaches a limit) fails the command without running it.
-                let expansion =
-                    match crate::word::expand_words(args, state, crate::word::ProcessSubs::Allow) {
-                        Ok(expansion) => expansion,
-                        Err(e) => {
-                            eprintln!("vsh: {}: {}", expanded_program, e);
-                            return Ok(ExecutionResult::ExternalCommand { exit_code: 1 });
-                        }
-                    };
-
                 // Check if the command is a shell function before external execution.
                 // `if let Some(...)` performs a single map lookup; the former
                 // double-lookup plus expect shape could panic and duplicated
                 // the lookup.
                 if let Some(func_def) = state.functions.get(&expanded_program).cloned() {
-                    let result = execute_function_call(&func_def, &expansion.lossy_fields(), state);
-                    expansion.cleanup();
-                    return result;
+                    let expanded_args: Vec<String> = args
+                        .iter()
+                        .map(|a| crate::parser::expand_variables(a, state))
+                        .collect();
+                    return execute_function_call(&func_def, &expanded_args, state);
                 }
 
-                let expanded_args = &expansion.fields;
+                // Expand arguments with process substitutions
+                let mut all_process_subs = Vec::new();
+                let mut expanded_args = Vec::new();
+
+                for arg in args {
+                    let (expanded_arg, proc_subs) =
+                        crate::parser::expand_with_process_sub(arg, state)?;
+                    expanded_args.push(expanded_arg);
+                    all_process_subs.extend(proc_subs);
+                }
 
                 // Execute main command
                 if *background {
                     // Background execution
-                    match external::execute_external_background(
+                    let _job_id = external::execute_external_background(
                         &expanded_program,
-                        expanded_args,
+                        &expanded_args,
                         redirects,
                         state,
-                    ) {
-                        // The job may open a FIFO later: the job table keeps
-                        // the substitutions and releases them when it reaps
-                        // the job.
-                        Ok(job_id) => state
-                            .jobs
-                            .attach_process_subs(job_id, expansion.process_subs),
-                        // No job: nothing will open the FIFOs.
-                        Err(e) => {
-                            eprintln!("{}: {}", expanded_program, e);
-                            expansion.cleanup();
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("{}: {}", expanded_program, e);
+                        0 // No job created
+                    });
+
+                    // Cleanup all process substitutions
+                    for proc_sub in all_process_subs {
+                        if let Err(e) = proc_sub.cleanup() {
+                            eprintln!("Warning: Failed to cleanup process substitution: {}", e);
                         }
                     }
 
@@ -544,12 +649,12 @@ impl ExecutableCommand for Command {
                     // Foreground execution
                     let exit_code = if redirects.is_empty() {
                         // No redirections - use simple path
-                        external::execute_external(&expanded_program, expanded_args)
+                        external::execute_external(&expanded_program, &expanded_args)
                     } else {
                         // Has redirections - use redirection-aware execution
                         external::execute_external_with_redirects(
                             &expanded_program,
-                            expanded_args,
+                            &expanded_args,
                             redirects,
                             state,
                         )
@@ -559,7 +664,12 @@ impl ExecutableCommand for Command {
                         127
                     });
 
-                    expansion.cleanup();
+                    // Cleanup all process substitutions
+                    for proc_sub in all_process_subs {
+                        if let Err(e) = proc_sub.cleanup() {
+                            eprintln!("Warning: Failed to cleanup process substitution: {}", e);
+                        }
+                    }
 
                     Ok(ExecutionResult::ExternalCommand { exit_code })
                 }
@@ -571,28 +681,25 @@ impl ExecutableCommand for Command {
                 redirects,
                 background,
             } => {
-                if *background && !stages.is_empty() {
+                // Expand variables and command substitutions in all pipeline stages
+                let expanded_stages: Result<Vec<(String, Vec<String>)>> = stages
+                    .iter()
+                    .map(|(program, args)| {
+                        let expanded_program =
+                            crate::parser::expand_with_command_sub(program, state)?;
+                        let expanded_args: Result<Vec<String>> = args
+                            .iter()
+                            .map(|arg| crate::parser::expand_with_command_sub(arg, state))
+                            .collect();
+                        Ok((expanded_program, expanded_args?))
+                    })
+                    .collect();
+                let expanded_stages = expanded_stages?;
+
+                if *background && !expanded_stages.is_empty() {
                     return Err(anyhow::anyhow!(
                         "Background pipelines are not supported yet; refusing to run them in the foreground"
                     ));
-                }
-
-                // Expand every stage before any stage runs, so a failed
-                // expansion runs no part of the pipeline.
-                let mut expanded_stages: Vec<(String, Vec<std::ffi::OsString>)> = Vec::new();
-                let mut process_subs = Vec::new();
-                for (program, args) in stages {
-                    let expanded_program = crate::parser::expand_with_command_sub(program, state)?;
-                    match crate::word::expand_words(args, state, crate::word::ProcessSubs::Allow) {
-                        Ok(expansion) => {
-                            expanded_stages.push((expanded_program, expansion.fields));
-                            process_subs.extend(expansion.process_subs);
-                        }
-                        Err(e) => {
-                            eprintln!("vsh: {}: {}", expanded_program, e);
-                            return Ok(ExecutionResult::ExternalCommand { exit_code: 1 });
-                        }
-                    }
                 }
 
                 let exit_code = external::execute_pipeline(&expanded_stages, redirects, state)
@@ -600,12 +707,6 @@ impl ExecutableCommand for Command {
                         eprintln!("Pipeline error: {}", e);
                         127
                     });
-
-                crate::word::Expansion {
-                    fields: Vec::new(),
-                    process_subs,
-                }
-                .cleanup();
 
                 Ok(ExecutionResult::ExternalCommand { exit_code })
             }
@@ -695,15 +796,10 @@ impl ExecutableCommand for Command {
                 interpret_escapes,
                 redirects,
             } => {
-                let expansion =
-                    match crate::word::expand_words(args, state, crate::word::ProcessSubs::Allow) {
-                        Ok(expansion) => expansion,
-                        Err(e) => {
-                            eprintln!("vsh: echo: {}", e);
-                            return Ok(ExecutionResult::ExternalCommand { exit_code: 1 });
-                        }
-                    };
-                let expanded_args = &expansion.lossy_fields();
+                let expanded_args: Vec<String> = args
+                    .iter()
+                    .map(|a| crate::parser::expand_variables(a, state))
+                    .collect();
 
                 let output = if *interpret_escapes {
                     expanded_args
@@ -735,7 +831,6 @@ impl ExecutableCommand for Command {
                         Ok(())
                     })?;
                 }
-                expansion.cleanup();
                 Ok(ExecutionResult::Success)
             }
 
@@ -858,16 +953,13 @@ impl ExecutableCommand for Command {
                     let params: Vec<String> = args[1..].to_vec();
                     state.set_positional_params(params);
                 } else if args[0].starts_with('-') || args[0].starts_with('+') {
-                    // Shell options (stub: just acknowledge)
-                    // -e: exit on error, -x: trace, -u: error on unset, etc.
+                    // Shell options. `-e` is honoured; `-x` and `-u` are only
+                    // recorded.
                     for arg in args {
                         let enable = arg.starts_with('-');
                         for ch in arg[1..].chars() {
                             match ch {
-                                'e' => state.set_variable(
-                                    "SHOPT_E".to_string(),
-                                    if enable { "1" } else { "0" }.to_string(),
-                                ),
+                                'e' => state.errexit = enable,
                                 'x' => state.set_variable(
                                     "SHOPT_X".to_string(),
                                     if enable { "1" } else { "0" }.to_string(),
@@ -909,8 +1001,15 @@ impl ExecutableCommand for Command {
                     .map(|a| crate::parser::expand_variables(a, state))
                     .collect();
                 let combined = expanded_args.join(" ");
-                let cmd = crate::parser::parse_command(&combined)?;
-                cmd.execute(state)
+                match crate::parser::parse_command(&combined) {
+                    Ok(cmd) => cmd.execute(state),
+                    // A line that cannot be read is status 2, as in bash
+                    // and dash.
+                    Err(e) => {
+                        eprintln!("vsh: eval: {e}");
+                        Ok(ExecutionResult::ExternalCommand { exit_code: 2 })
+                    }
+                }
             }
 
             // Control structures
@@ -920,14 +1019,17 @@ impl ExecutableCommand for Command {
                 elif_parts,
                 else_body,
             } => {
-                // Execute condition and get exit code
-                let cond_result = condition.execute(state)?;
+                // Execute condition and get exit code. `set -e` does not
+                // apply to it.
+                let cond_result = as_condition(state, |s| condition.execute(s))?;
                 let cond_exit = match cond_result {
                     ExecutionResult::Success => 0,
                     ExecutionResult::Exit => return Ok(ExecutionResult::Exit),
                     ExecutionResult::Return { .. } => return Ok(cond_result),
                     ExecutionResult::ExternalCommand { exit_code } => exit_code,
                 };
+                // What follows the condition sees its status as `$?`.
+                state.last_exit_code = cond_exit;
 
                 if cond_exit == 0 {
                     // Condition succeeded — execute then body
@@ -936,13 +1038,14 @@ impl ExecutableCommand for Command {
 
                 // Try elif parts
                 for (elif_cond, elif_body) in elif_parts {
-                    let elif_result = elif_cond.execute(state)?;
+                    let elif_result = as_condition(state, |s| elif_cond.execute(s))?;
                     let elif_exit = match elif_result {
                         ExecutionResult::Success => 0,
                         ExecutionResult::Exit => return Ok(ExecutionResult::Exit),
                         ExecutionResult::Return { .. } => return Ok(elif_result),
                         ExecutionResult::ExternalCommand { exit_code } => exit_code,
                     };
+                    state.last_exit_code = elif_exit;
 
                     if elif_exit == 0 {
                         return execute_block(elif_body, state);
@@ -954,8 +1057,9 @@ impl ExecutableCommand for Command {
                     return execute_block(else_cmds, state);
                 }
 
-                // No branch matched — return last condition's exit code
-                Ok(ExecutionResult::ExternalCommand { exit_code: 1 })
+                // No branch ran: the status is 0 (POSIX 2.9.4.4). It was 1,
+                // which `set -e` would take for a failure.
+                Ok(ExecutionResult::ExternalCommand { exit_code: 0 })
             }
 
             Command::WhileLoop { condition, body } => {
@@ -1031,8 +1135,9 @@ impl ExecutableCommand for Command {
             } => {
                 use crate::parser::LogicalOperator;
 
-                // Execute left command
-                let left_result = left.execute(state)?;
+                // Execute left command. `set -e` does not apply to it, only
+                // to the command that ends the list.
+                let left_result = as_condition(state, |s| left.execute(s))?;
 
                 // Get exit code from left command
                 let left_exit_code = match left_result {
@@ -1041,6 +1146,10 @@ impl ExecutableCommand for Command {
                     ExecutionResult::Return { .. } => return Ok(left_result),
                     ExecutionResult::ExternalCommand { exit_code } => exit_code,
                 };
+                // The right side sees the status of the left as `$?`:
+                // `false || echo $?` prints 1. It printed the status of
+                // whatever had run before the list.
+                state.last_exit_code = left_exit_code;
 
                 // Short-circuit evaluation based on operator
                 match operator {
@@ -1116,7 +1225,9 @@ impl ExecutableCommand for Command {
             // Return from function
             Command::Return { code } => {
                 if state.functions.call_depth() == 0 {
-                    anyhow::bail!("return: can only return from a function");
+                    // Status 2, as bash gives.
+                    eprintln!("vsh: return: can only return from a function");
+                    return Ok(ExecutionResult::ExternalCommand { exit_code: 2 });
                 }
                 let exit_code = code.unwrap_or(state.last_exit_code);
                 state.last_exit_code = exit_code;
@@ -1198,6 +1309,58 @@ impl ExecutableCommand for Command {
         }
     }
 
+    /// The commands that hold other commands. Their status is that of a
+    /// command inside them, which `set -e` has already seen, or of a
+    /// condition, which `set -e` does not apply to.
+    fn is_compound(&self) -> bool {
+        matches!(
+            self,
+            Command::If { .. }
+                | Command::WhileLoop { .. }
+                | Command::UntilLoop { .. }
+                | Command::ForLoop { .. }
+                | Command::CaseStatement { .. }
+                | Command::LogicalOp { .. }
+                | Command::Source { .. }
+                | Command::Eval { .. }
+        )
+    }
+}
+
+impl ExecutableCommand for Command {
+    /// Every command is a boundary. A command that fails prints what went
+    /// wrong and fails with status 1; whatever ran it goes on, as in a POSIX
+    /// shell: the next line of a script or a function, the next turn of a
+    /// loop, the other side of `||`. It used to be an error that unwound
+    /// through every enclosing command, so `mkdir x || echo no` never ran
+    /// `echo no`, and a script ended at the first built-in that failed.
+    ///
+    /// With `set -e`, a simple command that fails ends the shell, outside
+    /// the contexts listed at [`ShellState::errexit_suppressed`].
+    ///
+    /// This never returns `Err`. The type stays a `Result` for the callers.
+    fn execute(&self, state: &mut ShellState) -> Result<ExecutionResult> {
+        let result = match self.run(state) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("vsh: {e}");
+                state.last_exit_code = 1;
+                ExecutionResult::ExternalCommand { exit_code: 1 }
+            }
+        };
+        if let ExecutionResult::ExternalCommand { exit_code } = result {
+            if exit_code != 0
+                && state.errexit
+                && state.errexit_suppressed == 0
+                && !self.is_compound()
+            {
+                state.last_exit_code = exit_code;
+                return Ok(ExecutionResult::Exit);
+            }
+        }
+        Ok(result)
+    }
+
     fn is_reversible(&self) -> bool {
         matches!(
             self,
@@ -1261,13 +1424,15 @@ impl ExecutableCommand for Command {
                     format!("history {}", count)
                 }
             }
-            Command::Exit => "exit".to_string(),
+            Command::Exit { .. } => "exit".to_string(),
             Command::Quit => "quit".to_string(),
             Command::Begin { name } => format!("begin {}", name),
             Command::Commit => "commit".to_string(),
             Command::Rollback => "rollback".to_string(),
             Command::Graph => "graph".to_string(),
             Command::Proofs => "proofs".to_string(),
+            Command::Help { .. } => "help".to_string(),
+            Command::Refused { .. } => "(refused)".to_string(),
             Command::Ls { path, .. } => {
                 if let Some(p) = path {
                     format!("ls {}", p)
@@ -1308,7 +1473,7 @@ impl ExecutableCommand for Command {
                 if args.is_empty() {
                     program.clone()
                 } else {
-                    format!("{} {}", program, join_words(args))
+                    format!("{} {}", program, args.join(" "))
                 }
             }
             Command::Pipeline { stages, .. } => {
@@ -1318,7 +1483,7 @@ impl ExecutableCommand for Command {
                         if args.is_empty() {
                             prog.clone()
                         } else {
-                            format!("{} {}", prog, join_words(args))
+                            format!("{} {}", prog, args.join(" "))
                         }
                     })
                     .collect();
@@ -1394,7 +1559,7 @@ impl ExecutableCommand for Command {
                 format!("{} {} {}", left.description(), op_str, right.description())
             }
 
-            Command::Echo { args, .. } => format!("echo {}", join_words(args)),
+            Command::Echo { args, .. } => format!("echo {}", args.join(" ")),
             Command::True => "true".to_string(),
             Command::False => "false".to_string(),
             Command::Read { var_names, .. } => format!("read {}", var_names.join(" ")),
@@ -1470,17 +1635,50 @@ impl ExecutableCommand for Command {
     }
 }
 
+/// What a built-in returns when it has refused its operands: it has done
+/// nothing, and it fails with status 1. This is a result like any other
+/// failed command's, so whatever ran the command goes on: a script, a
+/// function body, a loop, or a person at the prompt.
+const REFUSED: ExecutionResult = ExecutionResult::ExternalCommand { exit_code: 1 };
+
+/// Expand a built-in's operand. If the expansion made it read as an option,
+/// say so and return `None`; the caller then returns [`REFUSED`].
+///
+/// The parser has already refused the options a built-in does not handle,
+/// but it sees the words as written. An operand written `$opt` passes it and
+/// can still expand to `-p`. A program given that word would take it for an
+/// option, so the built-in refuses it too, and does nothing, where it used
+/// to make a directory named `-p`.
+///
+/// A word that already read as an option when it was written can only have
+/// come after `--`, which makes it an operand, so it is let through. A word
+/// after `--` that becomes one only by expansion (`mkdir -- "$name"`) is
+/// still refused: the parser does not hand on where `--` stood. The message
+/// says how to name such a file.
+fn expand_operand(name: &str, raw: &str, state: &ShellState) -> Option<String> {
+    let expanded = crate::parser::expand_variables(raw, state);
+    if crate::parser::reads_as_option(&expanded) && !crate::parser::reads_as_option(raw) {
+        eprintln!(
+            "vsh: {name}: '{raw}' expands to '{expanded}', which reads as an option the \
+             built-in {name} does not handle; nothing was done (write ./{expanded} to name a file)"
+        );
+        return None;
+    }
+    Some(expanded)
+}
+
 /// Execute a shell function call with arguments.
 ///
 /// Steps:
 /// 1. Save current positional parameters
 /// 2. Set new positional parameters from function arguments
 /// 3. Push a function frame for local variable scoping
-/// 4. Parse the raw function body, splitting on semicolons/newlines with
-///    control-structure awareness (so `if/fi`, `for/done`, `while/done`,
-///    and `case/esac` work inside a function body)
-/// 5. Execute each segment; stop early on `return` / `exit`
-/// 6. Restore positional parameters and local variables
+/// 4. Run the body ([`run_function_body`])
+/// 5. Pop the frame: restore positional parameters and local variables
+///
+/// Step 5 runs however the body ended: at its last command, at `return` or
+/// `exit`, or at a command that returned an error. The error still goes to
+/// the caller; the frame does not go with it.
 fn execute_function_call(
     func_def: &crate::functions::FunctionDef,
     args: &[String],
@@ -1495,6 +1693,47 @@ fn execute_function_call(
     // Push a function frame
     state.functions.push_frame(saved_params.clone());
 
+    // Run the body. There is no `?` on this call, and there must not be one:
+    // the frame is popped before the result goes back, whichever it is. An
+    // error that left with the frame still pushed would leave the caller
+    // with the function's local variables and positional parameters, and
+    // with a call depth that lets `local` and `return` run outside any
+    // function.
+    let result = run_function_body(func_def, state);
+
+    // Pop function frame and restore local variables
+    if let Some(frame) = state.functions.pop_frame() {
+        // Restore positional parameters
+        state.set_positional_params(frame.saved_params);
+
+        // Restore local variables to their previous values
+        for (var_name, prev_value) in &frame.saved_vars {
+            match prev_value {
+                Some(val) => state.set_variable(var_name.clone(), val.clone()),
+                None => {
+                    state.unset_variable(var_name);
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Run the body of a shell function, inside the frame that
+/// [`execute_function_call`] pushed and will pop.
+///
+/// 1. Parse the raw function body, splitting on semicolons/newlines with
+///    control-structure awareness (so `if/fi`, `for/done`, `while/done`,
+///    and `case/esac` work inside a function body)
+/// 2. Execute each segment; stop early on `return` / `exit`
+///
+/// This is a function of its own so that every way out of the body, the `?`
+/// below included, comes back to one place in the caller.
+fn run_function_body(
+    func_def: &crate::functions::FunctionDef,
+    state: &mut ShellState,
+) -> Result<ExecutionResult> {
     // Execute function body. We prefer the raw body string (which preserves
     // control-structure integrity) and fall back to the pre-split segments
     // for older in-memory definitions.
@@ -1548,27 +1787,28 @@ fn execute_function_call(
             Err(e) => {
                 eprintln!("{}: {}", func_def.name, e);
                 state.last_exit_code = 1;
-            }
-        }
-    }
-
-    // Pop function frame and restore local variables
-    if let Some(frame) = state.functions.pop_frame() {
-        // Restore positional parameters
-        state.set_positional_params(frame.saved_params);
-
-        // Restore local variables to their previous values
-        for (var_name, prev_value) in &frame.saved_vars {
-            match prev_value {
-                Some(val) => state.set_variable(var_name.clone(), val.clone()),
-                None => {
-                    state.unset_variable(var_name);
-                }
+                // The function's own status too: a body whose last line
+                // could not be read returned the result of the line before
+                // it, so the call counted as a success.
+                last_result = ExecutionResult::ExternalCommand { exit_code: 1 };
             }
         }
     }
 
     Ok(last_result)
+}
+
+/// Run `f` where `set -e` does not apply: a condition, or a command of an
+/// `&&` or `||` list that is not the last. The context closes on every way
+/// out of `f`.
+fn as_condition(
+    state: &mut ShellState,
+    f: impl FnOnce(&mut ShellState) -> Result<ExecutionResult>,
+) -> Result<ExecutionResult> {
+    state.errexit_suppressed += 1;
+    let result = f(state);
+    state.errexit_suppressed -= 1;
+    result
 }
 
 /// Execute a block of commands in sequence, returning the result of the last command.
@@ -1628,7 +1868,7 @@ fn execute_loop(
         }
         iterations += 1;
 
-        let cond_result = condition.execute(state)?;
+        let cond_result = as_condition(state, |s| condition.execute(s))?;
         let cond_exit = match cond_result {
             ExecutionResult::Success => 0,
             ExecutionResult::Exit => return Ok(ExecutionResult::Exit),
@@ -1637,6 +1877,7 @@ fn execute_loop(
             }
             ExecutionResult::ExternalCommand { exit_code } => exit_code,
         };
+        state.last_exit_code = cond_exit;
         let should_continue = match kind {
             LoopKind::While => cond_exit == 0,
             LoopKind::Until => cond_exit != 0,
@@ -1660,15 +1901,6 @@ fn execute_loop(
     }
 
     Ok(last_result)
-}
-
-/// Words written back as source and separated by spaces.
-fn join_words(words: &[crate::word::Word]) -> String {
-    words
-        .iter()
-        .map(|w| w.to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Match a word against a case pattern (supports glob-style wildcards)
