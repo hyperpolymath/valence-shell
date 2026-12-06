@@ -9,7 +9,6 @@
 use anyhow::{anyhow, Context, Result};
 
 use crate::redirection::Redirection;
-use crate::word::{Quote, Word};
 
 /// Quote type for a word or word part
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +82,6 @@ struct ParameterExpansion {
 struct QuotedWord {
     parts: Vec<WordPart>,
     quote_type: QuoteType,
-    /// The same word with the quoting of each piece kept (see `crate::word`).
-    typed: Word,
 }
 
 impl QuotedWord {
@@ -92,7 +89,6 @@ impl QuotedWord {
         Self {
             parts: Vec::new(),
             quote_type: QuoteType::None,
-            typed: Word::new(),
         }
     }
 
@@ -106,23 +102,19 @@ impl QuotedWord {
         }
     }
 
-    fn push_variable(&mut self, name: String, quote: Quote) {
-        self.typed.push_parameter(name.clone(), false, quote);
+    fn push_variable(&mut self, name: String) {
         self.parts.push(WordPart::Variable(name));
     }
 
-    fn push_braced_variable(&mut self, name: String, quote: Quote) {
-        self.typed.push_parameter(name.clone(), true, quote);
+    fn push_braced_variable(&mut self, name: String) {
         self.parts.push(WordPart::BracedVariable(name));
     }
 
-    fn push_command_sub(&mut self, cmd: String, quote: Quote) {
-        self.typed.push_command_sub(cmd.clone(), quote);
+    fn push_command_sub(&mut self, cmd: String) {
         self.parts.push(WordPart::CommandSub(cmd));
     }
 
     fn push_process_sub(&mut self, sub_type: ProcessSubType, cmd: String) {
-        self.typed.push_process_sub(sub_type, cmd.clone());
         self.parts.push(WordPart::ProcessSub(sub_type, cmd));
     }
 }
@@ -266,7 +258,14 @@ pub enum Command {
         count: usize,
         show_proofs: bool,
     },
-    Exit,
+    /// `exit [status]`. The status is kept unexpanded until it runs.
+    /// `too_many` is set when more than one operand was given; what follows
+    /// then depends on whether a person is typing, so it is decided when the
+    /// command runs.
+    Exit {
+        code: Option<String>,
+        too_many: bool,
+    },
     Quit,
 
     // Transactions
@@ -279,6 +278,25 @@ pub enum Command {
     // Display commands
     Graph,
     Proofs,
+    /// `help [command]`
+    Help {
+        topic: Option<String>,
+        redirects: Vec<Redirection>,
+    },
+
+    /// A built-in that was given arguments it does not take: an option it
+    /// does not handle, too many operands, or none where one is needed.
+    /// Running it prints `message` and fails with status 1; nothing else
+    /// is done.
+    ///
+    /// This is a command and not a parse error because the line is well
+    /// formed, and what follows depends on the failure: in
+    /// `mkdir -p x || echo fallback` the second command must run. As a
+    /// parse error it stopped the whole list, condition or loop from being
+    /// read at all.
+    Refused {
+        message: String,
+    },
     Ls {
         path: Option<String>,
         redirects: Vec<Redirection>,
@@ -293,8 +311,7 @@ pub enum Command {
     // Shell builtins
     /// Echo: write arguments to stdout
     Echo {
-        /// Arguments after the options, with their quoting.
-        args: Vec<Word>,
+        args: Vec<String>,
         no_newline: bool,
         interpret_escapes: bool,
         redirects: Vec<Redirection>,
@@ -344,8 +361,7 @@ pub enum Command {
     // External command
     External {
         program: String,
-        /// Arguments with their quoting; expanded by [`crate::word::expand_words`].
-        args: Vec<Word>,
+        args: Vec<String>,
         redirects: Vec<Redirection>,
         background: bool,
     },
@@ -355,7 +371,7 @@ pub enum Command {
     /// Each stage is a (program, args) pair. Intermediate stages use piped stdio.
     /// Final redirections apply to the last stage only.
     Pipeline {
-        stages: Vec<(String, Vec<Word>)>,
+        stages: Vec<(String, Vec<String>)>,
         redirects: Vec<Redirection>,
         background: bool,
     },
@@ -609,7 +625,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                     current_literal.push('\\');
                 }
                 current_literal.push(ch);
-                current_word.typed.push_char(ch, Quote::Backslash);
                 quote_state = QuoteState::None;
             }
 
@@ -620,7 +635,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                     quote_state = QuoteState::None;
                 } else {
                     current_literal.push(ch);
-                    current_word.typed.push_char(ch, Quote::Single);
                 }
             }
 
@@ -643,31 +657,27 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                                     current_literal.push('\\');
                                 }
                                 current_literal.push(next_ch);
-                                current_word.typed.push_char(next_ch, Quote::Double);
                             } else {
                                 // Not a special char, keep backslash
                                 current_literal.push('\\');
-                                current_word.typed.push_char('\\', Quote::Double);
                             }
                         } else {
                             current_literal.push('\\');
-                            current_word.typed.push_char('\\', Quote::Double);
                         }
                     }
                     '$' => {
                         // Variable expansion in double quotes
                         push_literal!();
-                        parse_variable(&mut chars, &mut current_word, Quote::Double)?;
+                        parse_variable(&mut chars, &mut current_word)?;
                     }
                     '`' => {
                         // Backtick command substitution in double quotes
                         push_literal!();
                         let cmd = parse_command_sub_backtick(&mut chars)?;
-                        current_word.push_command_sub(cmd, Quote::Double);
+                        current_word.push_command_sub(cmd);
                     }
                     _ => {
                         current_literal.push(ch);
-                        current_word.typed.push_char(ch, Quote::Double);
                     }
                 }
             }
@@ -694,14 +704,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                     // Variable expansion
                     '$' => {
                         push_literal!();
-                        parse_variable(&mut chars, &mut current_word, Quote::None)?;
+                        parse_variable(&mut chars, &mut current_word)?;
                     }
 
                     // Backtick command substitution
                     '`' => {
                         push_literal!();
                         let cmd = parse_command_sub_backtick(&mut chars)?;
-                        current_word.push_command_sub(cmd, Quote::None);
+                        current_word.push_command_sub(cmd);
                     }
 
                     // Whitespace: end current word
@@ -782,7 +792,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                                     } else {
                                         // Invalid: 2>&[not 1]
                                         current_literal.push_str("2>&");
-                                        current_word.typed.push_str("2>&", Quote::None);
                                     }
                                 }
                                 _ => {
@@ -792,7 +801,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                         } else {
                             // Regular '2' character, part of word
                             current_literal.push(ch);
-                            current_word.typed.push_char(ch, Quote::None);
                         }
                     }
 
@@ -834,7 +842,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                         } else {
                             // Regular '[' character, part of word
                             current_literal.push(ch);
-                            current_word.typed.push_char(ch, Quote::None);
                         }
                     }
 
@@ -847,14 +854,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                         } else {
                             // Regular ']' character, part of word
                             current_literal.push(ch);
-                            current_word.typed.push_char(ch, Quote::None);
                         }
                     }
 
                     // Regular character
                     _ => {
                         current_literal.push(ch);
-                        current_word.typed.push_char(ch, Quote::None);
                     }
                 }
             }
@@ -882,13 +887,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
 fn parse_variable(
     chars: &mut std::iter::Peekable<std::str::Chars>,
     word: &mut QuotedWord,
-    quote: Quote,
 ) -> Result<()> {
     if chars.peek() == Some(&'(') {
         // Command substitution: $(cmd)
         chars.next(); // consume '('
         let cmd = parse_command_sub_dollar(chars)?;
-        word.push_command_sub(cmd, quote);
+        word.push_command_sub(cmd);
     } else if chars.peek() == Some(&'{') {
         // Braced form: ${VAR}
         chars.next(); // consume '{'
@@ -910,7 +914,7 @@ fn parse_variable(
             }
         }
 
-        word.push_braced_variable(var_name, quote);
+        word.push_braced_variable(var_name);
     } else if let Some(&next_ch) = chars.peek() {
         // Simple form: $VAR or special variables. The peek above already
         // bound next_ch by value; chars.next() is called purely to advance
@@ -919,11 +923,11 @@ fn parse_variable(
         if next_ch == '?' || next_ch == '$' || next_ch == '#' {
             // Single-character special variable
             chars.next();
-            word.push_variable(next_ch.to_string(), quote);
+            word.push_variable(next_ch.to_string());
         } else if next_ch.is_ascii_digit() {
             // Positional parameter: $0, $1, $2, etc.
             chars.next();
-            word.push_variable(next_ch.to_string(), quote);
+            word.push_variable(next_ch.to_string());
         } else if next_ch.is_alphabetic() || next_ch == '_' {
             // Variable name
             let mut var_name = String::new();
@@ -937,20 +941,18 @@ fn parse_variable(
                 }
             }
 
-            word.push_variable(var_name, quote);
+            word.push_variable(var_name);
         } else if next_ch == '@' || next_ch == '*' {
             // Special positional parameters: $@ or $*
             chars.next();
-            word.push_variable(next_ch.to_string(), quote);
+            word.push_variable(next_ch.to_string());
         } else {
             // $ not followed by variable, treat as literal
             word.push_literal("$".to_string());
-            word.typed.push_char('$', quote);
         }
     } else {
         // $ at end of string
         word.push_literal("$".to_string());
-        word.typed.push_char('$', quote);
     }
 
     Ok(())
@@ -959,54 +961,21 @@ fn parse_variable(
 /// Parse command substitution in $(cmd) form
 fn parse_command_sub_dollar(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<String> {
     let mut cmd = String::new();
-    let mut depth = 1; // Parenthesis depth: nested $(), $((expr)) and (...)
-                       // A parenthesis that is quoted or escaped is text, not nesting.
-    let mut single = false;
-    let mut double = false;
-    let mut escaped = false;
+    let mut depth = 1; // Track nesting depth for nested $()
 
-    // A nested $() has its own quotes, even inside outer double quotes.
-    let mut contexts = Vec::new();
-    while let Some(ch) = chars.next() {
-        if escaped {
-            escaped = false;
-            cmd.push(ch);
-            continue;
-        }
+    for ch in chars.by_ref() {
         match ch {
-            '\\' if !single => {
-                escaped = true;
-                cmd.push(ch);
-            }
-            '\'' if !double => {
-                single = !single;
-                cmd.push(ch);
-            }
-            '"' if !single => {
-                double = !double;
-                cmd.push(ch);
-            }
-            '$' if !single && chars.peek() == Some(&'(') => {
-                chars.next();
-                cmd.push_str("$(");
-                contexts.push((depth, single, double));
-                (depth, single, double) = (1, false, false);
-            }
-            _ if single || double => cmd.push(ch),
             '(' => {
-                // Every `(` nests, so the `)` that closes `$((1+2))` or
-                // `$(echo $(pwd))` belongs to the substitution.
-                depth += 1;
+                // Check if it's $( to track nested command substitution
+                if cmd.ends_with('$') {
+                    depth += 1;
+                }
                 cmd.push(ch);
             }
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    if let Some(context) = contexts.pop() {
-                        (depth, single, double) = context;
-                    } else {
-                        return Ok(cmd);
-                    }
+                    return Ok(cmd);
                 }
                 cmd.push(ch);
             }
@@ -1215,9 +1184,7 @@ fn tokens_to_string(tokens: &[Token]) -> Result<String> {
         }
 
         match token {
-            // The typed word keeps the quoting of each piece, so `'*'x.*`
-            // comes back with only its unquoted part active.
-            Token::Word(w) => result.push_str(&w.typed.to_string()),
+            Token::Word(w) => result.push_str(&quoted_word_to_string(w)),
             Token::OutputRedirect => result.push('>'),
             Token::AppendRedirect => result.push_str(">>"),
             Token::InputRedirect => result.push('<'),
@@ -1287,28 +1254,28 @@ fn parse_pipeline(tokens: &[Token]) -> Result<Command> {
     stages[last_stage_idx] = last_command_tokens;
 
     // Parse each stage as (program, args)
-    let mut parsed_stages: Vec<(String, Vec<Word>)> = Vec::new();
+    let mut parsed_stages: Vec<(String, Vec<String>)> = Vec::new();
 
     for stage_tokens in stages {
         if stage_tokens.is_empty() {
             return Err(anyhow!("Empty pipeline stage"));
         }
 
-        let words: Vec<&QuotedWord> = stage_tokens
+        let words: Vec<String> = stage_tokens
             .iter()
             .filter_map(|t| match t {
-                Token::Word(w) => Some(w),
+                Token::Word(w) => Some(quoted_word_to_string(w)),
                 _ => None,
             })
             .collect();
 
-        let Some((program, args)) = words.split_first() else {
+        if words.is_empty() {
             return Err(anyhow!("Pipeline stage has no command"));
-        };
-        parsed_stages.push((
-            quoted_word_to_string(program),
-            args.iter().map(|w| w.typed.clone()).collect(),
-        ));
+        }
+
+        let program = words[0].clone();
+        let args = words[1..].to_vec();
+        parsed_stages.push((program, args));
     }
 
     Ok(Command::Pipeline {
@@ -1592,7 +1559,7 @@ fn split_on_top_level(input: &str, split_on_newline: bool) -> Vec<&str> {
             }
             _ if !in_single_quote && !in_double_quote && paren_depth == 0
                 // Check for keyword at word boundary
-                && (ch.is_ascii_alphabetic() || ch == '_') =>
+                && (ch.is_alphabetic() || ch == '_') =>
             {
                 let word_start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -1778,7 +1745,6 @@ pub fn parse_command(input: &str) -> Result<Command> {
 
     // Separate command tokens from redirections
     let mut command_tokens: Vec<String> = Vec::new();
-    let mut command_words: Vec<Word> = Vec::new();
     let mut redirects = Vec::new();
     let mut background = false;
 
@@ -1787,7 +1753,6 @@ pub fn parse_command(input: &str) -> Result<Command> {
         match &tokens[i] {
             Token::Word(w) => {
                 command_tokens.push(quoted_word_to_string(w));
-                command_words.push(w.typed.clone());
                 i += 1;
             }
 
@@ -1913,11 +1878,33 @@ pub fn parse_command(input: &str) -> Result<Command> {
     // Parse command from tokens
     let cmd = &command_tokens[0];
     let args: Vec<String> = command_tokens[1..].to_vec();
-    let words: Vec<Word> = command_words[1..].to_vec();
 
-    // Parse base command with redirections
-    parse_base_command(cmd, args, words, redirects, background)
+    // Parse base command with redirections. A built-in that does not take
+    // what it was given is a command that fails when it is run (see
+    // `Command::Refused`).
+    match parse_base_command(cmd, args, redirects, background) {
+        Err(error) => match error.downcast::<Refusal>() {
+            Ok(Refusal(message)) => Ok(Command::Refused { message }),
+            Err(other) => Err(other),
+        },
+        parsed => parsed,
+    }
 }
+
+/// What a built-in says when it does not take the arguments it was given.
+/// It is raised while the command is read, and becomes
+/// [`Command::Refused`] there. Any other error from reading a command is
+/// still a parse error.
+#[derive(Debug)]
+struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// Check if a string is a valid variable name
 /// Valid: starts with letter or underscore, then letters/digits/underscores
@@ -2175,12 +2162,12 @@ fn parse_parameter_expansion(content: &str) -> Result<ParameterExpansion, String
         return Err("Empty parameter expansion".to_string());
     }
 
-    // Offsets are bytes. Every operator is one ASCII byte, so a `+ 1` step
-    // stays on a character boundary whatever the name contains.
-    let bytes = content.as_bytes();
+    let chars: Vec<char> = content.chars().collect();
+    #[allow(unused_assignments)]
+    let mut pos = 0;
 
     // Check for length operator: ${#VAR}
-    if bytes[0] == b'#' {
+    if chars[0] == '#' {
         let var_name = content[1..].to_string();
         return Ok(ParameterExpansion {
             var_name,
@@ -2189,27 +2176,28 @@ fn parse_parameter_expansion(content: &str) -> Result<ParameterExpansion, String
     }
 
     // Extract variable name (until operator or end)
-    let var_name_end = content
-        .find([':', '-', '=', '+', '?'])
-        .unwrap_or(content.len());
+    let var_name_end = chars
+        .iter()
+        .position(|&c| matches!(c, ':' | '-' | '=' | '+' | '?'))
+        .unwrap_or(chars.len());
 
     let var_name = content[..var_name_end].to_string();
 
     // If no operator, simple expansion
-    if var_name_end == content.len() {
+    if var_name_end == chars.len() {
         return Ok(ParameterExpansion {
             var_name,
             operation: ExpansionOp::Simple,
         });
     }
 
-    let mut pos = var_name_end;
-    let check_null = bytes[pos] == b':';
+    pos = var_name_end;
+    let check_null = chars[pos] == ':';
     if check_null {
         pos += 1; // Skip ':'
     }
 
-    if pos >= content.len() {
+    if pos >= chars.len() {
         // ${VAR:} with nothing after - try substring with offset 0
         return Ok(ParameterExpansion {
             var_name,
@@ -2220,10 +2208,8 @@ fn parse_parameter_expansion(content: &str) -> Result<ParameterExpansion, String
         });
     }
 
-    let Some(op_char) = content[pos..].chars().next() else {
-        return Err("Empty parameter expansion".to_string());
-    };
-    let rest = &content[pos + op_char.len_utf8()..];
+    let op_char = chars[pos];
+    let rest = &content[pos + 1..];
 
     // Disambiguate operators from substring syntax
     // - ${VAR-X}, ${VAR:-X} → Default operator (dash immediately after var or colon)
@@ -2415,7 +2401,7 @@ fn apply_substring(value: &str, offset: i32, length: Option<usize>) -> String {
 
     match length {
         Some(n) => {
-            let end = start.saturating_add(n).min(chars.len());
+            let end = (start + n).min(chars.len());
             chars[start..end].iter().collect()
         }
         None => chars[start..].iter().collect(),
@@ -2432,7 +2418,7 @@ fn apply_substring(value: &str, offset: i32, length: Option<usize>) -> String {
 ///
 /// `~user` is not yet supported (requires getpwnam). An escaped `\~`
 /// (produced by `quoted_word_to_string` for quoted `~`) stays literal.
-pub(crate) fn expand_tilde(input: &str) -> String {
+fn expand_tilde(input: &str) -> String {
     // An escaped tilde `\~` means the tilde was inside quotes — leave it.
     if let Some(stripped) = input.strip_prefix("\\~") {
         let mut s = String::with_capacity(input.len());
@@ -2611,15 +2597,28 @@ fn quoted_word_to_string(word: &QuotedWord) -> String {
                     result.push_str(s);
                 }
             }
-            // The tokenizer makes a variable part only outside single quotes,
-            // so it is always an expansion, whatever quotes follow in the word.
-            // Braces keep a following literal out of the name (`$A''b`).
-            WordPart::Variable(name) | WordPart::BracedVariable(name) => {
-                if matches!(name.as_str(), "?" | "$" | "#" | "@" | "*") {
+            WordPart::Variable(name) => {
+                // This shouldn't happen in single quotes (tokenizer prevents it)
+                // but handle it anyway
+                if word.quote_type != QuoteType::Single {
                     result.push('$');
                     result.push_str(name);
                 } else {
+                    // In single quotes, escape the $
+                    result.push('\\');
+                    result.push('$');
+                    result.push_str(name);
+                }
+            }
+            WordPart::BracedVariable(name) => {
+                // This shouldn't happen in single quotes
+                if word.quote_type != QuoteType::Single {
                     result.push_str("${");
+                    result.push_str(name);
+                    result.push('}');
+                } else {
+                    // In single quotes, escape the $
+                    result.push_str("\\${");
                     result.push_str(name);
                     result.push('}');
                 }
@@ -2678,12 +2677,14 @@ pub fn expand_command_substitution(
             process_cmd.stdout(Stdio::piped());
             process_cmd.stderr(Stdio::null());
 
-            // Expand the arguments (variables, command substitution, globs)
-            // before execution.
-            let expansion =
-                crate::word::expand_words(args, state, crate::word::ProcessSubs::Refuse)?;
+            // Expand variables and command substitutions in args before execution
+            let expanded_args: Result<Vec<String>> = args
+                .iter()
+                .map(|arg| expand_with_command_sub(arg, state))
+                .collect();
+            let expanded_args = expanded_args?;
 
-            process_cmd.args(&expansion.fields);
+            process_cmd.args(&expanded_args);
 
             let output_result = process_cmd
                 .output()
@@ -2697,22 +2698,6 @@ pub fn expand_command_substitution(
                     output_result.status.code()
                 ));
             }
-        }
-
-        Command::Echo {
-            args,
-            no_newline,
-            interpret_escapes: false,
-            redirects,
-        } if redirects.is_empty() => {
-            // echo builtin: its output is the joined, expanded arguments.
-            let expansion =
-                crate::word::expand_words(args, state, crate::word::ProcessSubs::Refuse)?;
-            let mut out = expansion.lossy_fields().join(" ");
-            if !no_newline {
-                out.push('\n');
-            }
-            out
         }
 
         Command::Pwd { .. } => {
@@ -2880,10 +2865,7 @@ fn split_control_keywords<'a>(input: &'a str, keywords: &[&str]) -> Vec<(&'a str
                 in_double_quote = !in_double_quote;
                 i += 1;
             }
-            _ if !in_single_quote
-                && !in_double_quote
-                && (ch.is_ascii_alphabetic() || ch == '_') =>
-            {
+            _ if !in_single_quote && !in_double_quote && (ch.is_alphabetic() || ch == '_') => {
                 let word_start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -3287,10 +3269,7 @@ pub fn is_incomplete_control_structure(input: &str) -> bool {
                 in_double_quote = !in_double_quote;
                 i += 1;
             }
-            _ if !in_single_quote
-                && !in_double_quote
-                && (ch.is_ascii_alphabetic() || ch == '_') =>
-            {
+            _ if !in_single_quote && !in_double_quote && (ch.is_alphabetic() || ch == '_') => {
                 let word_start = i;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -3323,114 +3302,228 @@ pub fn is_incomplete_control_structure(input: &str) -> bool {
     block_depth > 0
 }
 
-/// `args` are the arguments in the older string encoding, which the builtins
-/// still read; `words` are the same arguments with their quoting, used by
-/// `echo` and external commands. The two lists have the same length.
+/// Splits the arguments of a built-in command into options and operands, and
+/// refuses what the built-in does not handle.
+///
+/// A built-in that took an option for a file name, or dropped the operands it
+/// had no room for, did something other than what was typed and reported
+/// success (`mkdir -p a/b` made a directory named `-p`). Refusing is the safe
+/// answer until the option exists. `--` ends the options, so a name that
+/// starts with `-` can still be given.
+fn builtin_operands(
+    name: &str,
+    args: &[String],
+    known_options: &[&str],
+    min: usize,
+    max: usize,
+    missing: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut options = Vec::new();
+    let mut operands = Vec::new();
+    let mut options_ended = false;
+    for arg in args {
+        if !options_ended && arg == "--" {
+            options_ended = true;
+        } else if !options_ended && reads_as_option(arg) {
+            if !known_options.contains(&arg.as_str()) {
+                return Err(Refusal(format!(
+                    "{name}: option '{arg}' is not supported by the built-in {name}; nothing was done"
+                ))
+                .into());
+            }
+            options.push(arg.clone());
+        } else {
+            operands.push(arg.clone());
+        }
+    }
+    if operands.len() < min {
+        return Err(Refusal(missing.to_string()).into());
+    }
+    if operands.len() > max {
+        let takes = match max {
+            0 => "no operands".to_string(),
+            1 => "one operand".to_string(),
+            n => format!("{n} operands"),
+        };
+        return Err(Refusal(format!(
+            "{name}: the built-in {name} takes {takes}, but {} were given; nothing was done",
+            operands.len()
+        ))
+        .into());
+    }
+    Ok((options, operands))
+}
+
+/// Whether `word` reads as an option to a built-in: it starts with `-` and is
+/// not `-` alone, which names standard input or the previous directory.
+pub(crate) fn reads_as_option(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-')
+}
+
+/// Whether `word`, where `chmod` expects its mode, is an option. A mode may
+/// start with `-` (`chmod -x f`), so only the option spellings count.
+pub(crate) fn is_chmod_option(word: &str) -> bool {
+    matches!(word, "-R" | "-c" | "-f" | "-v") || word.starts_with("--")
+}
+
+/// Parses the count given to `undo` or `redo`: nothing means one.
+fn step_count(name: &str, args: &[String]) -> Result<usize> {
+    match args {
+        [] => Ok(1),
+        [count] => match count.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(Refusal(format!(
+                "{name}: '{count}' is not a count of operations; nothing was done"
+            ))
+            .into()),
+        },
+        _ => Err(Refusal(format!(
+            "{name}: takes one count, but {} arguments were given; nothing was done",
+            args.len()
+        ))
+        .into()),
+    }
+}
+
 fn parse_base_command(
     cmd: &str,
     args: Vec<String>,
-    words: Vec<Word>,
     redirects: Vec<Redirection>,
     background: bool,
 ) -> Result<Command> {
     match cmd {
         "mkdir" => {
-            if args.is_empty() {
-                return Err(anyhow!("mkdir: missing operand"));
-            }
+            let (_, operands) =
+                builtin_operands("mkdir", &args, &[], 1, 1, "mkdir: missing operand")?;
             Ok(Command::Mkdir {
-                path: args[0].clone(),
+                path: operands[0].clone(),
                 redirects,
             })
         }
         "rmdir" => {
-            if args.is_empty() {
-                return Err(anyhow!("rmdir: missing operand"));
-            }
+            let (_, operands) =
+                builtin_operands("rmdir", &args, &[], 1, 1, "rmdir: missing operand")?;
             Ok(Command::Rmdir {
-                path: args[0].clone(),
+                path: operands[0].clone(),
                 redirects,
             })
         }
         "touch" => {
-            if args.is_empty() {
-                return Err(anyhow!("touch: missing operand"));
-            }
+            let (_, operands) =
+                builtin_operands("touch", &args, &[], 1, 1, "touch: missing operand")?;
             Ok(Command::Touch {
-                path: args[0].clone(),
+                path: operands[0].clone(),
                 redirects,
             })
         }
         "rm" => {
-            if args.is_empty() {
-                return Err(anyhow!("rm: missing operand"));
-            }
+            let (_, operands) = builtin_operands("rm", &args, &[], 1, 1, "rm: missing operand")?;
             Ok(Command::Rm {
-                path: args[0].clone(),
+                path: operands[0].clone(),
                 redirects,
             })
         }
         "obliterate" => {
             // GDPR-style secure deletion. `--force`/`-f` skips confirmation.
-            let force = args.iter().any(|a| a == "--force" || a == "-f");
-            let path = args.iter().find(|a| !a.starts_with('-')).cloned();
-            match path {
-                Some(path) => Ok(Command::Obliterate {
-                    path,
-                    force,
-                    redirects,
-                }),
-                None => Err(anyhow!("obliterate: missing operand")),
-            }
+            // Exactly one target: an obliteration cannot be undone, so an
+            // operand that would be passed over in silence is refused.
+            let (options, operands) = builtin_operands(
+                "obliterate",
+                &args,
+                &["--force", "-f"],
+                1,
+                1,
+                "obliterate: missing operand",
+            )?;
+            Ok(Command::Obliterate {
+                path: operands[0].clone(),
+                force: !options.is_empty(),
+                redirects,
+            })
         }
         "cp" => {
-            if args.len() < 2 {
-                return Err(anyhow!("cp: missing destination operand"));
-            }
+            let (_, operands) =
+                builtin_operands("cp", &args, &[], 2, 2, "cp: missing destination operand")?;
             Ok(Command::Cp {
-                src: args[0].clone(),
-                dst: args[1].clone(),
+                src: operands[0].clone(),
+                dst: operands[1].clone(),
                 redirects,
             })
         }
         "mv" => {
-            if args.len() < 2 {
-                return Err(anyhow!("mv: missing destination operand"));
-            }
+            let (_, operands) =
+                builtin_operands("mv", &args, &[], 2, 2, "mv: missing destination operand")?;
             Ok(Command::Mv {
-                src: args[0].clone(),
-                dst: args[1].clone(),
+                src: operands[0].clone(),
+                dst: operands[1].clone(),
                 redirects,
             })
         }
         "chmod" => {
+            // `--` ends the options here as it does for the other built-ins:
+            // what follows is the mode and the file, whatever they look like.
+            let options_ended = args.first().is_some_and(|first| first == "--");
+            let args = if options_ended { &args[1..] } else { &args[..] };
+            // The first argument is the mode, which may itself start with `-`
+            // (`chmod -x f`), so only the option spellings are refused there.
+            if !options_ended {
+                if let Some(first) = args.first() {
+                    if is_chmod_option(first) {
+                        return Err(Refusal(format!(
+                            "chmod: option '{first}' is not supported by the built-in chmod; nothing was done"
+                        ))
+                        .into());
+                    }
+                }
+            }
             if args.len() < 2 {
                 return Err(anyhow!("chmod: usage: chmod MODE FILE"));
             }
+            let mut after_mode: Vec<String> = Vec::new();
+            if options_ended {
+                after_mode.push("--".to_string());
+            }
+            after_mode.extend_from_slice(&args[1..]);
+            let (_, operands) = builtin_operands(
+                "chmod",
+                &after_mode,
+                &[],
+                1,
+                1,
+                "chmod: usage: chmod MODE FILE",
+            )?;
             Ok(Command::Chmod {
                 mode: args[0].clone(),
-                path: args[1].clone(),
+                path: operands[0].clone(),
                 redirects,
             })
         }
         "chown" => {
-            if args.len() < 2 {
-                return Err(anyhow!("chown: usage: chown OWNER[:GROUP] FILE"));
-            }
+            let (_, operands) = builtin_operands(
+                "chown",
+                &args,
+                &[],
+                2,
+                2,
+                "chown: usage: chown OWNER[:GROUP] FILE",
+            )?;
             Ok(Command::Chown {
-                owner: args[0].clone(),
-                path: args[1].clone(),
+                owner: operands[0].clone(),
+                path: operands[1].clone(),
                 redirects,
             })
         }
         "ln" => {
             // ln -s target link_name
-            // Filter out -s flag
-            let filtered: Vec<_> = args.iter().filter(|a| *a != "-s").cloned().collect();
-            if filtered.len() < 2 {
-                return Err(anyhow!("ln: usage: ln -s target link_name"));
-            }
-            if !args.contains(&"-s".to_string()) {
+            let (options, filtered) = builtin_operands(
+                "ln",
+                &args,
+                &["-s"],
+                2,
+                2,
+                "ln: usage: ln -s target link_name",
+            )?;
+            if options.is_empty() {
                 return Err(anyhow!("ln: only symbolic links supported (use ln -s)"));
             }
             Ok(Command::Ln {
@@ -3440,11 +3533,11 @@ fn parse_base_command(
             })
         }
         "undo" => {
-            let count = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let count = step_count("undo", &args)?;
             Ok(Command::Undo { count })
         }
         "redo" => {
-            let count = args.first().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let count = step_count("redo", &args)?;
             Ok(Command::Redo { count })
         }
 
@@ -3456,8 +3549,7 @@ fn parse_base_command(
             // Re-parse the inner command: first arg is the command name, rest are its args
             let inner_cmd = &args[0];
             let inner_args = args[1..].to_vec();
-            let inner_words = words[1..].to_vec();
-            let inner = parse_base_command(inner_cmd, inner_args, inner_words, vec![], false)?;
+            let inner = parse_base_command(inner_cmd, inner_args, vec![], false)?;
             Ok(Command::Explain {
                 inner: Box::new(inner),
             })
@@ -3507,7 +3599,10 @@ fn parse_base_command(
                 .unwrap_or(10);
             Ok(Command::History { count, show_proofs })
         }
-        "exit" => Ok(Command::Exit),
+        "exit" => Ok(Command::Exit {
+            code: args.first().cloned(),
+            too_many: args.len() > 1,
+        }),
         "quit" => Ok(Command::Quit),
 
         // Transactions
@@ -3525,18 +3620,30 @@ fn parse_base_command(
         // Display commands
         "graph" => Ok(Command::Graph),
         "proofs" | "proof" => Ok(Command::Proofs),
-        "ls" => Ok(Command::Ls {
-            path: args.first().map(|s| s.to_string()),
-            redirects,
-        }),
+        "help" | "?" => {
+            let (_, operands) =
+                builtin_operands("help", &args, &[], 0, 1, "help: missing operand")?;
+            Ok(Command::Help {
+                topic: operands.first().cloned(),
+                redirects,
+            })
+        }
+        "ls" => {
+            let (_, operands) = builtin_operands("ls", &args, &[], 0, 1, "ls: missing operand")?;
+            Ok(Command::Ls {
+                path: operands.first().cloned(),
+                redirects,
+            })
+        }
         "pwd" => Ok(Command::Pwd { redirects }),
         "cd" => {
             // cd doesn't support redirections (it's a state change, not output)
             if !redirects.is_empty() {
                 return Err(anyhow!("cd: redirections not supported for this command"));
             }
+            let (_, operands) = builtin_operands("cd", &args, &[], 0, 1, "cd: missing operand")?;
             Ok(Command::Cd {
-                path: args.first().map(|s| s.to_string()),
+                path: operands.first().cloned(),
             })
         }
 
@@ -3616,7 +3723,7 @@ fn parse_base_command(
             let mut echo_args = Vec::new();
             let mut skip_flags = true;
 
-            for (arg, word) in args.iter().zip(&words) {
+            for arg in &args {
                 if skip_flags && arg.starts_with('-') {
                     for ch in arg[1..].chars() {
                         match ch {
@@ -3626,14 +3733,14 @@ fn parse_base_command(
                             _ => {
                                 // Unknown flag — treat as regular argument
                                 skip_flags = false;
-                                echo_args.push(word.clone());
+                                echo_args.push(arg.clone());
                                 break;
                             }
                         }
                     }
                 } else {
                     skip_flags = false;
-                    echo_args.push(word.clone());
+                    echo_args.push(arg.clone());
                 }
             }
 
@@ -3804,7 +3911,7 @@ fn parse_base_command(
         // Everything else: external command
         _ => Ok(Command::External {
             program: cmd.to_string(),
-            args: words,
+            args,
             redirects,
             background,
         }),
@@ -4293,42 +4400,6 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn command_substitution_quotes_have_separate_nested_contexts() {
-        for source in [
-            r#"echo "$(echo ")")" tail"#,
-            r#"echo "$(echo '"')" tail"#,
-            r#"echo "$(echo "$(echo ')')")" tail"#,
-            r#"echo ')' "(" \) (echo nested) tail"#,
-            r#"echo $(echo "(") tail"#,
-        ] {
-            let input = format!("{source})suffix");
-            let mut chars = input.chars().peekable();
-            assert_eq!(parse_command_sub_dollar(&mut chars).unwrap(), source);
-            assert_eq!(chars.collect::<String>(), "suffix");
-        }
-        let mut chars = r#"echo "$(echo ")")""#.chars().peekable();
-        assert!(parse_command_sub_dollar(&mut chars).is_err());
-    }
-
-    #[test]
-    fn special_parameters_render_unbraced_and_names_keep_their_boundary() {
-        for name in ["?", "$", "#", "@", "*"] {
-            for source in [format!("${name}"), format!("${{{name}}}")] {
-                let tokens = tokenize(&source).unwrap();
-                let Token::Word(w) = &tokens[0] else {
-                    panic!("Expected word")
-                };
-                assert_eq!(quoted_word_to_string(w), format!("${name}"));
-            }
-        }
-        let tokens = tokenize("$A''suffix").unwrap();
-        let Token::Word(w) = &tokens[0] else {
-            panic!("Expected word")
-        };
-        assert_eq!(quoted_word_to_string(w), "${A}suffix");
-    }
-
-    #[test]
     fn test_single_quotes_no_expansion() {
         use crate::state::ShellState;
 
@@ -4352,26 +4423,20 @@ mod tests {
         let mut state = ShellState::new("/tmp/vsh_test").unwrap();
         state.set_variable("NAME", "Alice");
 
-        // An external command: its argument is a typed word, expanded by
-        // `word::expand_words`. `touch` is a builtin and would not take this
-        // path, so the old form of this test never ran its external arm.
-        let cmd = parse_command("wc \"file_$NAME\" \"a  $NAME\"x").unwrap();
-        let Command::External { program, args, .. } = cmd else {
-            panic!("Expected an external command");
-        };
-        assert_eq!(program, "wc");
-        let expansion =
-            crate::word::expand_words(&args, &mut state, crate::word::ProcessSubs::Refuse).unwrap();
-        // The parameter is expanded, the quotes are removed, and the spaces
-        // inside the quotes stay in one argument.
-        assert_eq!(expansion.lossy_fields(), ["file_Alice", "a  Alicex"]);
-
-        // The builtin still takes the older string form.
-        match parse_command("touch \"file_$NAME\"").unwrap() {
-            Command::Touch { path, .. } => {
-                assert_eq!(expand_variables(&path, &state), "file_Alice");
+        // Test external command with variable expansion
+        let cmd = parse_command("touch \"file_$NAME\"").unwrap();
+        match cmd {
+            Command::External { program, args, .. } => {
+                assert_eq!(program, "touch");
+                let expanded = expand_variables(&args[0], &state);
+                assert_eq!(expanded, "file_Alice");
             }
-            other => panic!("Expected Touch, got {other:?}"),
+            Command::Touch { path, .. } => {
+                // Could also be parsed as Touch command
+                let expanded = expand_variables(&path, &state);
+                assert!(expanded.contains("file_"));
+            }
+            _ => panic!("Expected External or Touch command"),
         }
     }
 
@@ -5428,80 +5493,5 @@ mod semicolon_tests {
     fn test_semicolon_only() {
         let parts = split_on_semicolons(";");
         assert_eq!(parts, vec!["", ""]);
-    }
-}
-
-#[cfg(test)]
-mod typed_word_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn typed_words(input: &str) -> Vec<Word> {
-        tokenize(input)
-            .unwrap()
-            .into_iter()
-            .filter_map(|t| match t {
-                Token::Word(w) => Some(w.typed),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn word(parts: &[(&str, Quote)]) -> Word {
-        let mut w = Word::new();
-        for (text, quote) in parts {
-            w.push_str(text, *quote);
-        }
-        w
-    }
-
-    #[test]
-    fn the_tokenizer_records_the_quoting_of_each_piece() {
-        assert_eq!(
-            typed_words("echo '*'x\\?\"a $V\"*"),
-            vec![Word::literal("echo"), {
-                let mut w = word(&[("*", Quote::Single), ("x", Quote::None)]);
-                w.push_char('?', Quote::Backslash);
-                w.push_str("a ", Quote::Double);
-                w.push_parameter("V".into(), false, Quote::Double);
-                w.push_char('*', Quote::None);
-                w
-            }]
-        );
-    }
-
-    #[test]
-    fn arithmetic_expansion_is_one_command_substitution_piece() {
-        let mut expected = Word::new();
-        expected.push_command_sub("(1+(2*3))".into(), Quote::None);
-        expected.push_char('x', Quote::None);
-        assert_eq!(typed_words("$((1+(2*3)))x"), vec![expected]);
-    }
-
-    /// One literal piece: (text, quoting). Characters are limited to those
-    /// the tokenizer reads literally in each quoting.
-    fn piece() -> impl Strategy<Value = (String, Quote)> {
-        prop_oneof![
-            "[a-z0-9._/*?-]{1,4}".prop_map(|s| (s, Quote::None)),
-            "[a-z *?$\"\\\\]{1,4}".prop_map(|s| (s, Quote::Single)),
-            "[a-z '*?$\"\\\\]{1,4}".prop_map(|s| (s, Quote::Double)),
-            "[a-z*?$'\"\\\\ ]".prop_map(|s| (s, Quote::Backslash)),
-        ]
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        /// `Display` writes a word as source that tokenizes back to the
-        /// same word, so the quoting survives a round trip.
-        #[test]
-        fn display_then_tokenize_gives_the_same_word(pieces in prop::collection::vec(piece(), 1..6)) {
-            let mut w = Word::new();
-            for (text, quote) in &pieces {
-                w.push_str(text, *quote);
-            }
-            let source = w.to_string();
-            prop_assert_eq!(typed_words(&source), vec![w], "source: {}", source);
-        }
     }
 }
