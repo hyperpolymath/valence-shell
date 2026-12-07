@@ -355,8 +355,14 @@ mod tests {
         proc_sub2.cleanup().unwrap();
     }
 
+    // The two tests below make a file whose name is not UTF-8. Apple's file
+    // systems (APFS, HFS+) refuse such a name ("Illegal byte sequence"), so
+    // there the file cannot exist and the tests cannot be set up; they run on
+    // every other Unix. `spawn_sh_passes_arguments_byte_for_byte` checks the
+    // step they share, on every Unix.
+
     /// A file named `bad\xff.bin` (not UTF-8) and a pattern that matches it.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     fn non_utf8_fixture(dir: &Path) -> String {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
@@ -365,7 +371,7 @@ mod tests {
         format!("{}/bad*.bin", crate::glob::escape(&dir.to_string_lossy()))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn output_redirect_keeps_non_utf8_filename_bytes() {
         let temp_dir = TempDir::new().unwrap();
@@ -379,7 +385,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "12345");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn input_redirect_keeps_non_utf8_filename_bytes() {
         let temp_dir = TempDir::new().unwrap();
@@ -393,6 +399,26 @@ mod tests {
         let mut child = start_command_with_input_redirect(&cmd, &mut state, &input).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "12345\n");
+    }
+
+    /// The arguments of `sh -c` reach it byte for byte and keep their
+    /// boundaries. An argument can carry bytes that are not UTF-8 on every
+    /// Unix, Apple's included, though a file name there cannot.
+    #[cfg(unix)]
+    #[test]
+    fn spawn_sh_passes_arguments_byte_for_byte() {
+        use std::os::unix::ffi::OsStringExt;
+        let temp_dir = TempDir::new().unwrap();
+        let out = temp_dir.path().join("arg.bin");
+        let arg = OsString::from_vec(b"bad \xff.bin".to_vec());
+
+        let mut child = spawn_sh(
+            "printf '%s' \"$1\" > \"$2\"",
+            &[arg, out.clone().into_os_string()],
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read(&out).unwrap(), b"bad \xff.bin");
     }
 
     /// Run `f` on another thread. True when it finishes within `secs`.
