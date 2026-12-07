@@ -343,7 +343,8 @@ commit on `main`.
 tree* (C3), in its own pull request (2026-12-07).
 |Hole q: with `.vsh_state.json` or `.vsh-audit.log` a symbolic link to a file
 outside the root, the shell's saves write over that file. It stays pinned open
-in the hole tests (`KNOWN_OPEN`) until C3 lands.
+in the hole tests (`KNOWN_OPEN`) until C3 lands. OD-62 puts that pull request
+on #230's branch.
 
 |*OD-58* |*Behaviour changes 18 and 19 of #232 are confirmed* (2026-12-07).
 |`undo`, `rollback` and `restore` refuse, and reverse nothing, while a
@@ -363,6 +364,44 @@ on every pull request* (2026-12-07).
 for ever, so the `pull_request` trigger has no path filter; the `push`
 trigger keeps its filter. Once #255 has landed, the owner adds `CI gate` to
 the Branch-Floor ruleset.
+
+|*OD-61* |*Behaviour changes 6 to 14 of #230 are confirmed* (2026-12-07).
+|On valence-shell#230: a changed length field in the journal is damage, so the
+shell does not start; the history size limit leaves the operations of an open
+transaction alone; `rollback` stops when a reversal cannot be saved, and first
+saves a state that could not be saved before, or refuses; a `redo` that fails
+keeps its entry and the data its record needs to be undone, and a `redo` whose
+change is made is used up even when its record cannot be saved; a `redo` that
+changes nothing records nothing; the redo of an unset keeps the variable's
+value; a redirection is recorded after its command runs, whatever the outcome.
+
+|*OD-62* |*C3 is its own pull request on #230's branch* (2026-12-07).
+|C3 moves the shell's state out of the session root, to an owner-only
+directory per session under an exclusive lock, which closes hole q (OD-57).
+Its pull request targets `claude/vsh-journal-redesign`. Once approved it is
+merged there, and #230 then lands with it: the journal and its new place reach
+`main` in one landing, after #232 (OD-59).
+
+|*OD-63* |*A rollback that a crash interrupts is made resumable by the
+write-ahead record of Phase E, not on #230* (2026-12-07).
+|On #230 each reversal is recorded as it is made, so a crash loses at most the
+record of the reversal in progress. That is enough to block the shell.
+Measured on #230 (2026-12-07), with the crash simulated by making that one
+reversal outside the shell: the saved state still shows the operation in
+place, so every later `rollback` stops on it and reverses nothing, and after a
+`commit` every `undo` stops on it. The way out is by hand: put back what that
+reversal changed (in the test, make the directory again), then run `rollback`
+again. With an intent record written before each reversal, the shell can see
+after a crash which reversal was made and finish the rollback, which is what
+OD-11 asks for.
+
+|*OD-64* |*The tests that make a file whose name is not UTF-8 run only where
+such a name can exist, and a new test checks the arguments of `sh -c` on every
+Unix* (2026-12-07).
+|Apple's file systems refuse such a name, so on the first run of #255 the
+macOS test jobs failed on those two tests. The option said they would run on
+Linux only; they are left out on Apple systems only, so the BSDs keep them.
+`spawn_sh_passes_arguments_byte_for_byte` checks the step the two tests share. Made in valence-shell#258 and carried into #255 (`bf51ba0`).
 |===
 
 '''''
