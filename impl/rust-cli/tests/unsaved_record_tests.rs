@@ -228,7 +228,9 @@ fn every_redirection_is_recorded_when_a_record_cannot_be_saved() {
     assert!(not_recorded(outcome));
 
     // Each truncation has a record that keeps the file's old contents.
-    // (How undo finds the file from the record is tested elsewhere.)
+    // Undo cannot use it yet: the record holds the file's absolute path,
+    // which undo resolves under the root a second time, as on `main`.
+    // hyperpolymath/valence-shell#232 fixes that, and lands first.
     let mut kept: Vec<Vec<u8>> = state
         .history
         .iter()
@@ -247,4 +249,30 @@ fn every_redirection_is_recorded_when_a_record_cannot_be_saved() {
         .filter(|op| op.op_type == OperationType::FileTruncated)
         .count();
     assert_eq!(truncations, 2);
+}
+
+/// When the command fails and the record of what its redirection changed
+/// cannot be saved either, the error says both. Only the command's error
+/// was returned, so nothing said that the emptied file had no saved record.
+#[test]
+fn a_failed_command_whose_redirection_cannot_be_recorded_reports_both() {
+    use vsh::redirection::{capture_and_redirect, Redirection};
+    let root = TempDir::new().unwrap();
+    let storage = SimStorage::new();
+    let mut state = open_on(&root, &storage);
+    fs::write(root.path().join("err"), "old err").unwrap();
+    let redirects = [Redirection::ErrorOutput {
+        file: "err".to_string(),
+    }];
+
+    refuse_writes(&storage, true);
+    let error = capture_and_redirect(&redirects, &mut state, |_| {
+        anyhow::bail!("the command failed")
+    })
+    .unwrap_err();
+
+    let shown = error.to_string();
+    assert!(shown.contains("the command failed"), "{shown}");
+    assert!(shown.contains("the change was made"), "{shown}");
+    assert!(error.downcast_ref::<NotRecorded>().is_some(), "{error:#}");
 }

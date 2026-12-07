@@ -139,3 +139,39 @@ fn a_cd_that_fails_keeps_the_previous_directory_in_the_same_shell() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// A `cd` that succeeds saves the directory it left, so a shell started
+/// later on the same root returns there with `cd -`. The tests above run one
+/// shell each, and would pass as well if the previous directory were kept in
+/// memory only.
+#[test]
+fn the_directory_a_cd_left_is_saved_for_the_next_shell() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    fs::set_permissions(root.path(), Permissions::from_mode(0o777)).expect("open the root");
+    for dir in ["inner", "inner/deeper"] {
+        fs::create_dir(root.path().join(dir)).expect("create the directory");
+        fs::set_permissions(root.path().join(dir), Permissions::from_mode(0o777))
+            .expect("open the directory");
+    }
+
+    let first = vsh(root.path(), "cd inner; cd deeper");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let next = vsh(root.path(), "cd -; pwd");
+    assert!(
+        next.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&next.stdout);
+    let last = stdout.lines().last().unwrap_or("");
+    let expected = fs::canonicalize(root.path().join("inner")).expect("canonical directory");
+    assert_eq!(
+        Path::new(last),
+        expected,
+        "`cd -` in the next shell should return to inner"
+    );
+}

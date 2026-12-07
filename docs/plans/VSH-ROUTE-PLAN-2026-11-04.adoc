@@ -284,8 +284,9 @@ whose record was not yet written, and, if records could not be saved for a
 while, every change made since the last record that was saved: the shell lets
 further changes go ahead while its state is unsaved, and only `rollback`
 saves it first and refuses if it cannot (review of 2026-12-07). The
-write-ahead record of Phase E closes both: with it, a change whose record
-cannot be written is not made. Done on the journal branch (section 14.4d).
+write-ahead record of Phase E is to close both: with it, a change whose record
+cannot be written is not made. It is not built. The error is done on the
+journal branch (section 14.4d).
 
 |*OD-50* |*The behaviour changes of the containment and baseline branches are
 confirmed.* The owner went through them by selector, in six groups: the
@@ -1497,16 +1498,17 @@ The recommendation was the first, with C5 still built. *Ruled 2026-11-17
 
 *A record that cannot be saved* (raised by review of the rollback, section
 14.4c). The shell does an operation and then writes its record. If the write
-fails, the operation has happened and the saved state does not know. Today
-every command except rollback prints a warning and reports success.
+fails, the operation has happened and the saved state does not know. When
+this was written, every command except rollback printed a warning and
+reported success. Since OD-49 such a command returns an error (section 14.4d).
 
 [cols="5,1,4",options="header"]
 |===
 |Option |E / D |Notes
 
 |Write the intent first: a record of what is about to be done, then the operation, then a record that it was done. If the first record cannot be written, the operation is not done. After a crash, an intent without its completion is settled by looking at the files |9 / 9 |The saved state is never behind the disk. It is the write-ahead rule of databases, and it needs each operation to say what the files look like before and after, which is what the change-set engine (Phase E) is to provide. Two records per operation
-|Do the operation, and if its record cannot be saved, return an error that says so. A script or an agent then sees a failure and can stop |7 / 8 |Small. The saved state can still be one operation behind after a crash between the operation and its record
-|Keep the warning |3 / 3 |A script does not see it. This is today's behaviour
+|Do the operation, and if its record cannot be saved, return an error that says so. A script or an agent then sees a failure and can stop |7 / 8 |Small. After a crash the saved state can still miss the operation whose record was not yet written, and every operation made while records could not be saved (section 14.4d)
+|Keep the warning |3 / 3 |A script does not see it. This was the behaviour before OD-49
 |===
 
 The recommendation was the second now, as part of the first engine release,

@@ -1095,20 +1095,28 @@ fn redo_change(state: &mut ShellState, op: &Operation) -> Result<Option<Operatio
     let path = state.resolve_path(&op.path);
 
     // The record this redo writes must be able to undo it. A removal or a
-    // truncation needs the contents as they are now, read before the file
-    // is touched. A copy, a link and an unlink need what the first record
-    // carried (the source path or the link target). An `unset` needs the
-    // value it removes, kept as `unset` keeps it.
+    // truncation needs the contents as they are now, and an unlink the
+    // target the link has now, read before anything is touched: another
+    // program may have changed them since the undo. A copy and a link need
+    // what the first record carried (the source path or the link target),
+    // which the redo itself uses. An `unset` needs the value it removes,
+    // kept as `unset` keeps it.
     let undo_data: Option<Vec<u8>> = match op.op_type {
-        // Read as `rm` and a truncating redirection do: without changing
-        // the file's access time where the system allows it.
+        // Read without changing the file's access time where the system
+        // allows it, and from a regular file only: a FIFO put in its place
+        // would make the read wait for a writer.
         OperationType::DeleteFile | OperationType::FileTruncated => Some(
-            crate::fs_pure::read_to_end(&path)
+            crate::fs_pure::read_regular_file(&path)
                 .context("Redo: could not read the file to keep its contents")?,
         ),
-        OperationType::CopyFile | OperationType::Symlink | OperationType::Unlink => {
-            op.undo_data.clone()
-        }
+        // Fails, and changes nothing, when the name is no longer a link.
+        OperationType::Unlink => Some(
+            fs::read_link(&path)
+                .context("Redo: could not read the link to keep its target")?
+                .into_os_string()
+                .into_encoded_bytes(),
+        ),
+        OperationType::CopyFile | OperationType::Symlink => op.undo_data.clone(),
         OperationType::UnsetVariable => match state.variables.get(&op.path) {
             None => return Ok(None),
             Some(value) => Some(

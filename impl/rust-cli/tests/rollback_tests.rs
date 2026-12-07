@@ -581,6 +581,126 @@ fn a_removal_redone_inside_a_transaction_can_be_rolled_back() {
     assert_eq!(fs::read_to_string(&file).unwrap(), "kept across rollback\n");
 }
 
+/// The contents that a redo of `rm` keeps are read from a regular file
+/// only, and without waiting. When another program had put a FIFO where
+/// the file was, opening it for reading waited for a writer: the redo hung,
+/// and once a writer came it removed the FIFO and kept what it read as the
+/// file's contents.
+#[cfg(unix)]
+#[test]
+fn a_redo_of_rm_refuses_what_is_not_a_regular_file_without_waiting() {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    let file = root.path().join("notes");
+    fs::write(&file, "kept\n").unwrap();
+    commands::rm(&mut state, "notes", false).unwrap();
+    commands::undo(&mut state, 1, false).unwrap();
+
+    // Another program puts a FIFO where the file was.
+    fs::remove_file(&file).unwrap();
+    nix::unistd::mkfifo(&file, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    // If the redo waits on the FIFO, open it for writing after a while, so
+    // that the redo and this test can end.
+    let (done, wait) = mpsc::channel::<()>();
+    let fifo = file.clone();
+    let watchdog = std::thread::spawn(move || {
+        if wait.recv_timeout(Duration::from_secs(5)).is_ok() {
+            return false;
+        }
+        for _ in 0..100 {
+            let writer = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+            if writer.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    });
+
+    let outcome = commands::redo(&mut state, 1, false);
+    let _ = done.send(());
+    let waited = watchdog.join().unwrap();
+
+    assert!(!waited, "the redo waited for a writer on the FIFO");
+    assert!(outcome.is_err(), "a FIFO is not the file the record keeps");
+    assert_eq!(
+        state.get_redo_stack().len(),
+        1,
+        "the redo cannot be tried again"
+    );
+    assert!(fs::symlink_metadata(&file).unwrap().file_type().is_fifo());
+}
+
+/// The record of a redone unlink keeps the target the link has when it is
+/// redone, as the redo of `rm` keeps the contents the file has then. It kept
+/// the target from the first record, so when another program had pointed the
+/// link elsewhere, undoing the redo made a link to the old target.
+///
+/// No command on this branch records an unlink yet; `rm` of a link does on
+/// hyperpolymath/valence-shell#232. The record is written here as that `rm`
+/// writes it.
+#[cfg(unix)]
+#[test]
+fn a_redo_of_an_unlink_keeps_the_target_the_link_has_then() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    let link = root.path().join("l");
+    state
+        .record_operation(
+            Operation::new(OperationType::Unlink, "l".to_string(), None)
+                .with_undo_data(b"a".to_vec()),
+        )
+        .unwrap();
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("a"));
+
+    // Another program points the link at `b`.
+    fs::remove_file(&link).unwrap();
+    symlink("b", &link).unwrap();
+
+    commands::redo(&mut state, 1, false).unwrap();
+    assert!(fs::symlink_metadata(&link).is_err());
+
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("b"));
+}
+
+/// When the name to unlink is no longer a link, the redo changes nothing and
+/// keeps its entry.
+#[cfg(unix)]
+#[test]
+fn a_redo_of_an_unlink_leaves_what_is_no_longer_a_link() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    let link = root.path().join("l");
+    state
+        .record_operation(
+            Operation::new(OperationType::Unlink, "l".to_string(), None)
+                .with_undo_data(b"a".to_vec()),
+        )
+        .unwrap();
+    commands::undo(&mut state, 1, false).unwrap();
+
+    // Another program puts a file where the link was.
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, "a file").unwrap();
+
+    assert!(commands::redo(&mut state, 1, false).is_err());
+    assert_eq!(fs::read_to_string(&link).unwrap(), "a file");
+    assert_eq!(state.get_redo_stack().len(), 1);
+}
+
 /// Redoing an `unset` must keep the value it removes, as `unset` does, so
 /// that undoing the redo puts the value back. Before, the redo kept nothing
 /// and the undo left the variable unset.

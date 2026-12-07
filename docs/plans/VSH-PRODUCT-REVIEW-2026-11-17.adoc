@@ -922,6 +922,10 @@ a directory; removing a directory also reads the paths directly under it, which
 must all be absent. A directory's entries are the paths under it, so adding
 `a/b` writes `a/b`, not `a`. The modification time of `a` does change, but it
 is not compared: if it were, any two changes in one directory would conflict.
+So it is not restored either. "Returns the tree" below, the tree hash of S3
+and "restores the tree exactly" in S4 all mean the same tree up to that: every
+path has its kind, its content and the metadata the changes record, and the
+modification times of directories whose entries changed are left out.
 (Corrected 2026-12-07: this defined the footprint as the paths named together
 with their parent directories. Changes to two entries of one directory then
 overlapped, while the rule for commuting below treated them as independent.)
@@ -1278,7 +1282,7 @@ run_one redir "$(printf 'cat <<EOF2\nheredoc $((1+1))\nEOF2')"
 === Limits of this runner
 
 The script is kept as it ran, because it is the record of how the tables above
-were measured. It has four limits (added 2026-12-07, from review):
+were measured. It has five limits (added 2026-12-07, from review):
 
 * Output is captured with `$(...)`, which drops trailing newlines, so a shell
   that leaves out a final newline still matches.
@@ -1291,6 +1295,12 @@ were measured. It has four limits (added 2026-12-07, from review):
 * Bash and the shell under test run in different temporary directories, so a
   line that prints the directory it runs in cannot match. The lines of this
   battery that print a directory change to `/tmp` first (`cd` or `pushd`).
+* Before the comparison, colour codes and every line that starts with a
+  receipt (`[op:` or `[txn:`, hex digits and `]`) are removed from the output of
+  the shell under test, and not from bash's. So the verdicts of Appendix A are
+  about output without receipts: a file command whose only difference from
+  bash is its receipt counts as the same. A program whose own output has such
+  a line would not match; no line of this battery prints one.
 
 To see whether these limits changed a verdict, the battery was run again on
 2026-12-07 against `main` as measured (63c14a0), with this script and with a
@@ -1302,7 +1312,14 @@ Appendix A line for line (57 the same, 54 different output, 1 exit status
 only). The other columns were not rechecked.
 
 The battery that replaced this runner, `impl/rust-cli/tests/conformance_battery.rs`
-(gate G0), has none of these limits. It starts the built program by its path,
-takes output and status from one run, compares the output text exactly apart
-from colour codes and receipt lines, and compares with expectations recorded from
-bash, not with a second run.
+(gate G0), removes the first three limits. It starts the built program by its
+path, takes output and status from one run, and compares the output text
+exactly with expectations recorded from bash, not with a second run. The
+expectations of the `rm` cases are the exception: they were written by hand
+from the POSIX description of `rm` (see `tests/conformance/battery.jsonl`).
+Two limits remain. Each case runs in a new temporary directory whose path is
+not replaced, so a case that prints its directory cannot match; the cases
+that look at the directory count a name in it instead (`pwd | grep -c zzdir`).
+And colour codes and every line that starts with `[op:` or `[txn:` are
+removed from the shell's output before the comparison; no case prints such a
+line of its own.

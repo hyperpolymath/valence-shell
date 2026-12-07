@@ -64,8 +64,16 @@ where
     // record, and undo could not put its contents back.
     let outcome = run_into_redirects(&resolved_redirects, state, &mut f);
     let recorded = redirect_setup.record_for_undo(state);
-    outcome?;
-    recorded
+    match (outcome, recorded) {
+        // Both failed: say both. The error stays a `NotRecorded`, so a
+        // caller can still tell that a change was made without its record.
+        (Err(failed), Err(unsaved)) => {
+            let both = format!("{failed}; and for its redirection, {unsaved}");
+            Err(unsaved.context(both))
+        }
+        (Err(failed), Ok(())) => Err(failed),
+        (Ok(()), recorded) => recorded,
+    }
 }
 
 /// Run `f`, and write what it prints to standard output to the
