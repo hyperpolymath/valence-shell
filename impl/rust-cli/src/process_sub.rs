@@ -638,33 +638,15 @@ mod tests {
         let out = temp_dir.path().join("arg.bin");
         let arg = OsString::from_vec(b"bad \xff.bin".to_vec());
 
-        let mut child = spawn_sh(
+        let mut child = sh_command(
             "printf '%s' \"$1\" > \"$2\"",
             &[arg, out.clone().into_os_string()],
         )
+        .stdin(std::process::Stdio::null())
+        .spawn()
         .unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read(&out).unwrap(), b"bad \xff.bin");
-    }
-
-    /// Run `f` on another thread. True when it finishes within `secs`.
-    /// A cleanup that waits forever fails the test instead of hanging the suite.
-    fn finishes_within(secs: u64, f: impl FnOnce() + Send + 'static) -> bool {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            f();
-            let _ = tx.send(());
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(secs))
-            .is_ok()
-    }
-
-    fn started(sub_type: ProcessSubType, cmd: &str) -> (TempDir, ProcessSubstitution) {
-        let temp_dir = TempDir::new().unwrap();
-        let mut state = ShellState::new(temp_dir.path().to_str().unwrap()).unwrap();
-        let mut sub = ProcessSubstitution::create(sub_type, cmd.to_string(), &mut state).unwrap();
-        sub.start(&mut state).unwrap();
-        (temp_dir, sub)
     }
 
     #[test]
