@@ -2452,7 +2452,8 @@ mod tests {
     /// A root the shell has to make is made one level at a time, and the
     /// directory holding each new level is synced. Which directories are
     /// synced is what this checks; that a sync survives a power loss is
-    /// the operating system's part.
+    /// the operating system's part. A directory is synced on Unix only, so
+    /// elsewhere the root is made and nothing is synced.
     #[test]
     fn test_a_new_root_is_made_durable_level_by_level() {
         let base = tempfile::tempdir().unwrap();
@@ -2461,14 +2462,16 @@ mod tests {
         let synced = create_dir_durably(&root).unwrap();
 
         assert!(root.is_dir());
-        assert_eq!(
-            synced,
-            [
+        let expected = if cfg!(unix) {
+            vec![
                 base.path().to_path_buf(),
                 base.path().join("a"),
                 base.path().join("a").join("b"),
             ]
-        );
+        } else {
+            Vec::new()
+        };
+        assert_eq!(synced, expected);
         // A root that exists is left alone.
         assert!(create_dir_durably(&root).unwrap().is_empty());
     }
