@@ -1023,11 +1023,11 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
             }
             OperationType::CreateFile => {
                 let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                fs::write(&path, content).context("Undo rm failed")?;
+                write_regular(&path, &content).context("Undo rm failed")?;
             }
             OperationType::WriteFile => {
                 let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                fs::write(&path, content).context("Undo write failed")?;
+                write_regular(&path, &content).context("Undo write failed")?;
             }
             OperationType::FileAppended => {
                 // Undo append: truncate file to original size
@@ -1038,10 +1038,7 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 let original_size =
                     u64::from_le_bytes(size_bytes[..8].try_into().context("Invalid size data")?);
 
-                use std::fs::OpenOptions;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
+                let file = open_regular_for_write(&path, false)
                     .context("Failed to open file for truncation")?;
                 cut_back_to(&file, original_size).context("Undo append (truncate) failed")?;
             }
@@ -1305,6 +1302,36 @@ fn redo_capture_limit(state: &ShellState) -> Option<u64> {
         .map(str::to_string)
         .or_else(|| std::env::var(REDO_CAPTURE_LIMIT_VAR).ok());
     parse_redo_capture_limit(setting.as_deref())
+}
+
+/// Open `path` for writing without blocking, and only if it is a regular
+/// file. A FIFO in its place gives an error at once (`ENXIO` with no reader,
+/// "not a regular file" otherwise) instead of waiting. `create` makes the
+/// file if it is missing; nothing is truncated.
+fn open_regular_for_write(path: &std::path::Path, create: bool) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Replace the content of the regular file at `path` (made if missing) with
+/// `content`, like `fs::write`, but without blocking on a FIFO in its place.
+fn write_regular(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let mut file = open_regular_for_write(path, true)?;
+    file.set_len(0)?;
+    file.write_all(content)
 }
 
 /// Cut `file` back to `size` bytes to reverse an append. A file that is

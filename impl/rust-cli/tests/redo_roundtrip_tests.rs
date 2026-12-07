@@ -724,6 +724,39 @@ fn undo_does_not_block_on_a_path_replaced_by_a_fifo() {
     assert!(err.to_string().contains("not a regular file"), "{err}");
 }
 
+/// Undo of a truncation or an append writes to the file. If the path has
+/// been replaced by a FIFO with no reader, that write must not wait for one:
+/// undo fails at once and leaves the entry to retry.
+#[cfg(unix)]
+#[test]
+fn undo_write_does_not_block_on_a_path_replaced_by_a_fifo() {
+    use vsh::executable::ExecutableCommand;
+    for line in ["/bin/echo hi > f", "/bin/echo hi >> f"] {
+        let (temp, mut state) = setup();
+        let f = temp.path().join("f");
+        fs::write(&f, b"before\n").unwrap();
+        vsh::parser::parse_command(line)
+            .unwrap()
+            .execute(&mut state)
+            .unwrap();
+        fs::remove_file(&f).unwrap();
+        let c_path = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads a NUL-terminated path and changes no memory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = commands::undo(&mut state, 1, false).map_err(|e| e.to_string());
+            let _ = done.send(result);
+        });
+        let result = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("{line}: undo blocked on the FIFO"));
+        assert!(result.is_err(), "{line}: undo cannot write a FIFO");
+        drop(temp);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The mode of a file that undo deletes
 // ---------------------------------------------------------------------------

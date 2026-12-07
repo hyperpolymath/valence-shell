@@ -228,6 +228,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   earlier size with zero bytes.
 - Redo of `unset` succeeds when the variable is already not set, where it
   failed and stayed on the redo stack.
+- Undo no longer blocks on a path that was replaced by a FIFO: the read it
+  does for redo, and its own write for a truncation, write or append, open
+  without blocking and accept only regular files.
 - Idris2 model: `redoUndoIdentity`, `undoRedoUndoIdentity`,
   `redoUndoComposition` added to `Filesystem.Composition`. Their status is
   the proof ledger's row for the undo/redo stack laws
