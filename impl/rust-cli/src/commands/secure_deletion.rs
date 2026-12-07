@@ -629,7 +629,20 @@ fn destroy_planned_with(
     }
     for link in &plan.links {
         // Removing a link removes only the link; its target is not touched.
-        root.remove_file(link)?;
+        // The name must still be the link the plan found. Anything put
+        // under it since (a regular file, say) would be unlinked without
+        // being overwritten, and reported obliterated.
+        let named = root
+            .symlink_metadata(&link.path)
+            .with_context(|| format!("Failed to stat {}", link.path.display()))?;
+        if !named.is_symlink() || named.dev() != link.dev || named.ino() != link.ino {
+            bail!(
+                "{} is no longer the link that was found when the directory was read; \
+                 it was left in place, and nothing more was destroyed",
+                link.path.display()
+            );
+        }
+        root.remove_file(&link.path)?;
     }
     for dir_path in &plan.dirs {
         root.remove_dir(dir_path)?;
@@ -774,10 +787,18 @@ struct DirPlan {
     /// Regular files to overwrite and remove.
     files: Vec<PathBuf>,
     /// Symbolic links to remove (the link only).
-    links: Vec<PathBuf>,
+    links: Vec<PlannedLink>,
     /// Sub-directories to remove, deepest first.
     dirs: Vec<PathBuf>,
     total_size: u64,
+}
+
+/// A symbolic link found by [`plan_dir`], with the device and inode that
+/// identify it, so that its removal can check the name still is that link.
+struct PlannedLink {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 /// Walk the directory at `contained` without following links, filling
@@ -794,7 +815,11 @@ fn plan_dir(dir: &Dir, contained: &Path, plan: &mut DirPlan) -> Result<()> {
             .symlink_metadata(&child)
             .with_context(|| format!("Failed to stat {}", child.display()))?;
         if meta.is_symlink() {
-            plan.links.push(child);
+            plan.links.push(PlannedLink {
+                path: child,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            });
         } else if meta.is_dir() {
             plan_dir(dir, &child, plan)?;
             plan.dirs.push(child);
@@ -879,6 +904,30 @@ mod tests {
         let left = fs::read_dir(temp_dir.path().join("d")).unwrap().count();
         assert_eq!(left, 1, "one file was destroyed before the sync failed");
         assert_eq!(destroyed, 1, "the destroyed file must be counted");
+    }
+
+    /// A link the plan found is removed only while its name is still that
+    /// link. A regular file put under the name afterwards (while the
+    /// confirmation was awaited, say) was unlinked without being
+    /// overwritten, and the directory was reported obliterated.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_link_replaced_after_planning_is_left_in_place() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::create_dir(temp_dir.path().join("d")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", temp_dir.path().join("d/link")).unwrap();
+        let root = Dir::open_ambient_dir(temp_dir.path(), cap_std::ambient_authority()).unwrap();
+        let mut plan = DirPlan::default();
+        plan_dir(&root, Path::new("d"), &mut plan).unwrap();
+        assert_eq!(plan.links.len(), 1);
+
+        fs::remove_file(temp_dir.path().join("d/link")).unwrap();
+        fs::write(temp_dir.path().join("d/link"), b"DATA").unwrap();
+        let mut destroyed = 0usize;
+        let result = destroy_planned(&root, &plan, Path::new("d"), false, &mut destroyed);
+
+        assert!(result.is_err(), "a changed name must stop the obliteration");
+        assert_eq!(fs::read(temp_dir.path().join("d/link")).unwrap(), b"DATA");
     }
 
     /// What another program appends to the file while the confirmation is
