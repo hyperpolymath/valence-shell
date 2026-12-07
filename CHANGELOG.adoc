@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Fixed — 2026-12-07 (a command does not wait for its substitutions; nested `${}`)
+
+- A command does not wait for a process substitution it never reads:
+  `echo <(sleep 5)` and `/bin/true <(sleep 5)` return at once, as in bash.
+  The substitution goes to the job table, which settles it at later safe
+  points without blocking. Before, the shell waited for `sleep` to end.
+- A `${...}` inside another ends at its own `}`: `${O:-${I}}` gives the
+  value of `I`, where it gave that value followed by a stray `}`. Only `${`
+  nests, as in bash, so `${O:-a{b}c}` gives `a{bc}`. The three places that
+  read a `${...}` reference now share one reader, so they agree on where it
+  ends.
+- The library's unit tests compile again on main. Two changes merged one
+  after the other (#258, then #257) left two copies of two test helpers in
+  `process_sub.rs` and a test calling a function #257 had removed.
+
 === Fixed — 2026-12-07 (process substitution leaves nothing behind, #245)
 
 - `<(cmd)` and `>(cmd)` are anonymous pipes named `/dev/fd/N`, as in bash,
