@@ -25,7 +25,8 @@
                         the replay of `es`;
    * `write-atomic`     with one event pending, the recovered state is the
                         one before that event or the one after it;
-   * `compaction-safe`  replacing the file by one snapshot record, when the
+   * `compaction-safe`  replacing a file whose events are all synced by one
+                        snapshot record of their replay, when the
                         replacement is all-or-nothing, never changes the
                         recovered state;
    * `append-shape`, `sync-shape`  appending a record then syncing keeps the
@@ -41,7 +42,10 @@
      well-formed frames at the front of the file. Bytes that were never
      written as a frame but carry a matching checksum would be accepted.
    * `compaction-safe` assumes the replacement is all-or-nothing (write a
-     new file, sync it, rename it over the old one, sync the directory).
+     new file, sync it, rename it over the old one, sync the directory), and
+     it is about a file with nothing pending (`journal es []`). With an
+     event still pending, a crash leaves either the state before that event
+     or a snapshot that holds it; that case is not covered here.
    * The Rust code is not derived from this model. The link is the storage
      interface in the Rust code and the crash-point harness
      (`impl/rust-cli/tests/journal_crash_tests.rs`), which is test evidence.
@@ -232,9 +236,9 @@ write-atomic es q fes fq cr with crash-recovery es (q ∷ []) fes fq cr
 -- Compaction
 
 -- Compaction writes a new file holding one snapshot of the current state
--- and puts it in place of the old one. If a crash leaves either the old
--- file (as any crash of it) or the complete new file, the recovered state
--- is the same.
+-- and puts it in place of the old one. If the old file has nothing pending,
+-- and a crash leaves either the old file (as any crash of it) or the
+-- complete new file, the recovered state is the same.
 compacted : List Event → List Byte
 compacted es = log (snapshot (replay es) ∷ [])
 
