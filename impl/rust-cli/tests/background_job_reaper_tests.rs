@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 //! A background job that ends is reaped, and its process substitutions are
-//! released and removed. Each test runs the `vsh` binary with `-c`.
+//! released. Nothing is left behind: no FIFO in `/tmp` and no substitution
+//! child, also when the shell exits before the job (issue #245). Each test
+//! runs the `vsh` binary with `-c`.
 //!
 //! A hung test would leave `sh` children that hold pipes, so every run has a
 //! time limit and kills the process group of the shell when it passes.
@@ -21,13 +23,13 @@ struct Run {
     _guard: Cleanup,
 }
 
-/// Kills the substitution children and removes the FIFOs of one shell when
-/// the test ends, whether it passed or not.
-struct Cleanup(u32);
+/// Kills the processes left in the test directory and removes the FIFOs of
+/// one shell when the test ends, whether it passed or not.
+struct Cleanup(u32, std::path::PathBuf);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        leftovers_cleanup(self.0);
+        leftovers_cleanup(self.0, &self.1);
     }
 }
 
@@ -45,7 +47,7 @@ fn vsh(dir: &Path, script: &str, secs: u64) -> Run {
         .spawn()
         .expect("vsh runs");
     let pid = child.id();
-    let guard = Cleanup(pid);
+    let guard = Cleanup(pid, dir.to_path_buf());
     let started = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -78,26 +80,27 @@ fn fifos_of(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// Processes whose command line names a FIFO of the shell with this pid.
-fn substitution_children_of(pid: u32) -> Vec<u32> {
-    let needle = format!("vsh-fifo-{pid}-");
+/// Processes that run in `dir`. The shell starts its substitutions and jobs
+/// in the test's own directory, so once the shell and its jobs have ended,
+/// any process found here is a substitution child left behind. (A pipe
+/// substitution's command line names no FIFO, so the directory is the mark.)
+fn processes_in(dir: &Path) -> Vec<u32> {
+    let dir = dir.canonicalize().unwrap();
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(proc_pid) = name.parse::<u32>() else {
             continue;
         };
-        if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
-            if String::from_utf8_lossy(&cmdline).contains(&needle) {
-                found.push(proc_pid);
-            }
+        if std::fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd == dir) {
+            found.push(proc_pid);
         }
     }
     found
 }
 
-fn leftovers_cleanup(pid: u32) {
-    for child in substitution_children_of(pid) {
+fn leftovers_cleanup(pid: u32, dir: &Path) {
+    for child in processes_in(dir) {
         let _ = Command::new("kill")
             .arg("-9")
             .arg(child.to_string())
@@ -133,7 +136,7 @@ fn an_unopened_substitution_of_an_ended_job_is_released_before_the_next_command(
     );
     assert!(fifos_of(run.pid).is_empty(), "a FIFO is left after exit");
     assert!(
-        substitution_children_of(run.pid).is_empty(),
+        processes_in(dir.path()).is_empty(),
         "the substitution child is still running"
     );
 }
@@ -188,7 +191,7 @@ fn a_read_still_gets_its_input_when_a_job_ends_during_it() {
         .stderr(Stdio::null())
         .spawn()
         .expect("vsh runs");
-    let _guard = Cleanup(child.id());
+    let _guard = Cleanup(child.id(), dir.path().to_path_buf());
     std::thread::sleep(Duration::from_millis(600));
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"hello\n").unwrap();
@@ -247,4 +250,92 @@ fn a_connected_substitution_of_an_ended_job_blocks_no_command() {
         std::fs::read_to_string(dir.path().join("out2")).unwrap(),
         "data"
     );
+}
+
+/// Wait up to `secs` for `done`; true when it held in time.
+fn eventually(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(secs) {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+#[test]
+fn a_job_that_still_runs_at_exit_leaves_no_fifo() {
+    // Issue #245: the shell exits at once, while the job has yet to read its
+    // substitution. The job still gets its input, and nothing is left in
+    // /tmp, neither while the job runs nor after.
+    let dir = TempDir::new().unwrap();
+    let run = vsh(
+        dir.path(),
+        "sh -c 'sleep 1; cat \"$1\"' sh <(pwd) > out &",
+        10,
+    );
+    assert!(run.success);
+    assert_eq!(
+        fifos_of(run.pid),
+        Vec::<String>::new(),
+        "a FIFO while the job runs"
+    );
+    let name = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let out = dir.path().join("out");
+    assert!(
+        eventually(10, || std::fs::read_to_string(&out)
+            .is_ok_and(|text| text.trim().ends_with(&name))),
+        "the job did not get its input"
+    );
+    assert_eq!(
+        fifos_of(run.pid),
+        Vec::<String>::new(),
+        "a FIFO after the job"
+    );
+    assert!(
+        eventually(5, || processes_in(dir.path()).is_empty()),
+        "processes left: {:?}",
+        processes_in(dir.path())
+    );
+}
+
+#[test]
+fn a_substitution_the_job_never_reads_ends_with_the_job() {
+    // The job never reads `<(yes)`. Once the job has ended, after the shell,
+    // `yes` must end too: nothing holds the pipe open for it.
+    let dir = TempDir::new().unwrap();
+    let run = vsh(dir.path(), "sh -c 'sleep 1' sh <(yes) &", 10);
+    assert!(run.success);
+    assert!(
+        eventually(10, || processes_in(dir.path()).is_empty()),
+        "processes left: {:?}",
+        processes_in(dir.path())
+    );
+    assert_eq!(fifos_of(run.pid), Vec::<String>::new());
+}
+
+#[test]
+fn an_output_substitution_still_working_at_exit_leaves_no_fifo() {
+    // The job writes into >(...) and ends; its reader works on after the
+    // shell has exited. It still writes its file, and no FIFO is left.
+    let dir = TempDir::new().unwrap();
+    let run = vsh(
+        dir.path(),
+        "sh -c 'printf data > \"$1\"' sh >(sh -c 'sleep 1; cat > out3') &",
+        10,
+    );
+    assert!(run.success);
+    let out = dir.path().join("out3");
+    assert!(
+        eventually(10, || std::fs::read_to_string(&out)
+            .is_ok_and(|text| text == "data")),
+        "the reader did not write its file"
+    );
+    assert_eq!(fifos_of(run.pid), Vec::<String>::new());
 }

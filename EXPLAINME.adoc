@@ -229,7 +229,7 @@ All share: *Multiple proof systems for cross-validation, honest status reporting
 
 | `impl/rust-cli/src/job_control.rs` | Job control: bg, fg, jobs, kill commands. Signal handling for Ctrl+Z (SIGTSTP), Ctrl+C (SIGINT).
 
-| `impl/rust-cli/src/process_substitution.rs` | Process substitution: <(cmd) and >(cmd) via FIFOs
+| `impl/rust-cli/src/process_sub.rs` | Process substitution: <(cmd) and >(cmd) via anonymous pipes named `/dev/fd/N`, with a FIFO fallback where `/dev/fd` is missing
 
 | `impl/rust-cli/src/arithmetic.rs` | Arithmetic expansion: $((expr)) with full operator support, shift overflow protection
 
