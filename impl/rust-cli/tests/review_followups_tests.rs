@@ -54,7 +54,7 @@ fn history_from_before_the_root_relative_format_is_not_applied() {
     let root_path = fs::canonicalize(root.path()).unwrap();
     fs::write(root_path.join("keep"), "x").unwrap();
     // An old record: `touch keep` made in a subdirectory would hold "keep".
-    let old = r#"{"history":[{"id":"00000000-0000-4000-8000-000000000001","op_type":"CreateFile","path":"keep","undo_data":null,"timestamp":"2026-01-01T00:00:00Z","executed":true,"undone":false,"by":null}],"transactions":[],"active_transaction":null}"#;
+    let old = r#"{"history":[{"id":"00000000-0000-8000-8000-000000000001","op_type":"CreateFile","path":"keep","undo_data":null,"timestamp":"2026-01-01T00:00:00Z","executed":true,"undone":false,"by":null}],"transactions":[],"active_transaction":null}"#;
     fs::write(root_path.join(".vsh_state.json"), old).unwrap();
     shell(&root_path, "undo");
     assert!(root_path.join("keep").exists(), "legacy record was applied");
