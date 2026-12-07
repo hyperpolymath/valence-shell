@@ -219,13 +219,21 @@ impl JobTable {
         lines
     }
 
-    /// Keep the process substitutions of a job until it ends: the job may open
-    /// a FIFO at any later time, so nothing is released while it runs.
+    /// Keep the process substitutions of a job until it ends, so their
+    /// children are reaped. The job was started holding its own copy of each
+    /// pipe end, so the shell closes its copy now: the pipe then ends with the
+    /// job, whether or not the shell is still there. A FIFO (where `/dev/fd`
+    /// is missing) may be opened by the job at any later time, so nothing is
+    /// released while the job runs.
     pub fn attach_process_subs(&mut self, id: usize, subs: Vec<ProcessSubstitution>) {
         if subs.is_empty() {
             return;
         }
-        self.process_subs.entry(id).or_default().extend(subs);
+        let kept = self.process_subs.entry(id).or_default();
+        for mut sub in subs {
+            sub.hand_over();
+            kept.push(sub);
+        }
     }
 
     /// Take the process substitutions of a job, for a caller that has seen the
@@ -353,12 +361,13 @@ impl Default for JobTable {
 }
 
 /// When the shell exits, release the substitutions of the jobs that have
-/// ended. A job that is still running may open its FIFO later, so its
-/// substitutions are left alone: dropping one would end its child and remove
-/// the FIFO under the job.
-// snip: a substitution of a job that still runs at exit is never released.
-// Its FIFO stays in the temp directory, and its child stays blocked until the
-// job opens the FIFO. The exit does not wait for the job.
+/// ended. The substitutions of a job that is still running are left alone:
+/// dropping one would end its child under the job. The exit does not wait
+/// for the job. With a pipe this leaves nothing behind: the shell's copy of
+/// the end was closed when the job started, so the pipe ends with the job.
+// snip: with the FIFO fallback (no usable `/dev/fd`), a job that still runs
+// at exit and never opens its FIFO leaves the FIFO in the temp directory and
+// the child blocked. A FIFO the job does open is removed by the child.
 impl Drop for JobTable {
     fn drop(&mut self) {
         for finished in self.reap_finished() {

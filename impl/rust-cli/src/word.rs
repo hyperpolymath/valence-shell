@@ -409,11 +409,7 @@ fn expand_segments(
                 }
                 let mut proc_sub = ProcessSubstitution::create(*kind, cmd.clone(), state)?;
                 proc_sub.start(state)?;
-                push(
-                    &mut out,
-                    &proc_sub.fifo_path.to_string_lossy(),
-                    Role::Literal,
-                );
+                push(&mut out, &proc_sub.path.to_string_lossy(), Role::Literal);
                 started.push(proc_sub);
             }
         }

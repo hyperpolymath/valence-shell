@@ -7,10 +7,10 @@ on:
       - 'impl/rust-cli/**'
       - 'proofs/lean4/**'
       - '.github/workflows/rust-cli.yml'
+  # Every pull request, with no path filter: `CI gate` is a required
+  # check (owner ruling OD-60), and a filtered-out pull request would
+  # wait for it forever.
   pull_request:
-    paths:
-      - 'impl/rust-cli/**'
-      - 'proofs/lean4/**'
 
 permissions:
   actions: read
@@ -26,14 +26,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6d9817901c499d6b02debbb57edb38d33daa680b  # stable
-        with:
-          components: rustfmt, clippy
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
-          workspaces: impl/rust-cli
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            impl/rust-cli/target
+          key: ${{ runner.os }}-rust-cli-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-cli-test-
 
       - name: Check formatting
         working-directory: impl/rust-cli
@@ -113,14 +122,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6d9817901c499d6b02debbb57edb38d33daa680b  # stable
-        with:
-          components: llvm-tools-preview
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
         with:
-          workspaces: impl/rust-cli
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            impl/rust-cli/target
+          key: ${{ runner.os }}-rust-cli-coverage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-cli-coverage-
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
@@ -144,3 +162,27 @@ jobs:
         with:
           name: coverage-lcov
           path: impl/rust-cli/lcov.info
+
+  # One check that a ruleset can require (owner ruling OD-55). It fails
+  # unless every job it needs succeeded: a skipped, cancelled or failed
+  # job fails it. `coverage` is left out: it measures, and is not a gate
+  # (see its step); `test` runs the same suite.
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [test, lean4]
+    permissions: {}
+    steps:
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # Fails closed: if jq cannot read the results, `passed` is not
+          # "true" and the gate fails.
+          passed=$(echo "$NEEDS" | jq 'all(.[]; .result == "success")') || passed=error
+          if [ "$passed" != "true" ]; then
+            echo "::error::a job the gate needs did not succeed (${passed})"
+            exit 1
+          fi
