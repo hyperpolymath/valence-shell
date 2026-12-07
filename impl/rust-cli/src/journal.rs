@@ -14,7 +14,7 @@
 //! # Record format
 //!
 //! ```text
-//! | length: u32, little-endian | check of the length: 4 bytes | payload: `length` bytes | SHA-256 of payload: 32 bytes |
+//! | length: u64, little-endian | check of the length: 4 bytes | payload: `length` bytes | SHA-256 of payload: 32 bytes |
 //! ```
 //!
 //! The first two fields are the header. The check is the first four bytes of
@@ -22,6 +22,12 @@
 //! be tested before it is used to find the end of the record. In the model
 //! the header is the function `hdr`, and the decoder's test
 //! `hdr (unhdr h) ≡ h` is this check.
+//!
+//! The length field is eight bytes (ruling OD-65). A compaction writes the
+//! whole retained history as one record, and that record can be longer than
+//! 4 GiB when the history holds the old contents of large files. With a
+//! 4-byte field such a record could not be written, and every later save
+//! failed with it.
 //!
 //! * A record cut short at any point is rejected (model: `step-torn`), and is
 //!   reported as an interrupted append, never as damage (model:
@@ -48,15 +54,16 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Width of the length field.
-pub const LENGTH_FIELD_LEN: usize = 4;
+pub const LENGTH_FIELD_LEN: usize = 8;
 /// Width of the check on the length field.
 pub const HEADER_CHECK_LEN: usize = 4;
 /// Width of the header: the length field, then its check.
 pub const HEADER_LEN: usize = LENGTH_FIELD_LEN + HEADER_CHECK_LEN;
 /// Width of the checksum.
 pub const SUM_LEN: usize = 32;
-/// Longest payload the length field can carry (model: `Frameable`).
-pub const MAX_PAYLOAD: usize = u32::MAX as usize;
+/// Longest payload the length field can carry (model: `Frameable`). No
+/// payload that fits in memory is longer.
+pub const MAX_PAYLOAD: u64 = u64::MAX;
 
 /// A payload too long for the length field.
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +72,9 @@ pub struct PayloadTooLong(pub usize);
 
 /// Hashed in front of the length field in every header check. It names this
 /// record format, so a journal written in another format is rejected at its
-/// first record and not misread.
-const HEADER_TAG: &[u8] = b"vsh-journal-header-v1";
+/// first record and not misread. Version 1 had a 4-byte length field; its
+/// journals were only ever written by development builds of this branch.
+const HEADER_TAG: &[u8] = b"vsh-journal-header-v2";
 
 fn checksum(payload: &[u8]) -> [u8; SUM_LEN] {
     Sha256::digest(payload).into()
@@ -85,7 +93,7 @@ fn header_check(length_field: &[u8; LENGTH_FIELD_LEN]) -> [u8; HEADER_CHECK_LEN]
 
 /// Append the frame for `payload` to `out` (model: `frame`).
 pub fn write_frame(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), PayloadTooLong> {
-    let len = u32::try_from(payload.len()).map_err(|_| PayloadTooLong(payload.len()))?;
+    let len = u64::try_from(payload.len()).map_err(|_| PayloadTooLong(payload.len()))?;
     let length_field = len.to_le_bytes();
     out.reserve(HEADER_LEN + payload.len() + SUM_LEN);
     out.extend_from_slice(&length_field);
@@ -124,7 +132,11 @@ fn read_header(bytes: &[u8]) -> Header {
     if *check != header_check(length_field) {
         return Header::Bad;
     }
-    Header::Good(u32::from_le_bytes(*length_field) as usize)
+    // A length that does not fit in a `usize` cannot fit in memory either.
+    // As `usize::MAX` it makes the record run past the end of any input,
+    // which is what it does.
+    let len = u64::from_le_bytes(*length_field);
+    Header::Good(usize::try_from(len).unwrap_or(usize::MAX))
 }
 
 /// Read one record from the front of `bytes` (model: `step`). Returns the
@@ -662,8 +674,8 @@ mod tests {
     #[test]
     fn frame_layout_is_length_check_payload_checksum() {
         let bytes = frame(b"ab").unwrap();
-        let length_field = 2u32.to_le_bytes();
-        assert_eq!(HEADER_LEN, 8);
+        let length_field = 2u64.to_le_bytes();
+        assert_eq!(HEADER_LEN, 12);
         assert_eq!(bytes.len(), HEADER_LEN + 2 + SUM_LEN);
         assert_eq!(&bytes[..LENGTH_FIELD_LEN], &length_field);
         assert_eq!(
@@ -679,14 +691,14 @@ mod tests {
     /// are a format, and old journals must not be misread.
     #[test]
     fn header_check_is_the_start_of_sha256_over_the_tag_and_the_length() {
-        let length_field = 5u32.to_le_bytes();
-        let mut hashed = b"vsh-journal-header-v1".to_vec();
+        let length_field = 5u64.to_le_bytes();
+        let mut hashed = b"vsh-journal-header-v2".to_vec();
         hashed.extend_from_slice(&length_field);
         assert_eq!(header_check(&length_field), Sha256::digest(&hashed)[..4]);
         // Different lengths give different checks, or the check says nothing.
         assert_ne!(
-            header_check(&5u32.to_le_bytes()),
-            header_check(&6u32.to_le_bytes())
+            header_check(&5u64.to_le_bytes()),
+            header_check(&6u64.to_le_bytes())
         );
     }
 
@@ -759,9 +771,36 @@ mod tests {
             }
             // The case from the review: the length made as large as it goes.
             let mut damaged = bytes.clone();
-            damaged[start..start + LENGTH_FIELD_LEN].copy_from_slice(&u32::MAX.to_le_bytes());
+            damaged[start..start + LENGTH_FIELD_LEN].copy_from_slice(&u64::MAX.to_le_bytes());
             assert_eq!(decode(&damaged).tail, Tail::Damaged, "record at {start}");
         }
+    }
+
+    /// The length field carries lengths beyond 32 bits (ruling OD-65), so a
+    /// snapshot of a history over 4 GiB is one record. Such a record is not
+    /// built here, as it needs that much memory; its header is, written out
+    /// byte by byte. A reader of a 4-byte length field would take the high
+    /// half of this one for the check, find it wrong, and call the file
+    /// damaged.
+    #[test]
+    fn a_length_beyond_32_bits_is_read_in_full() {
+        let len: u64 = (1 << 32) + 2;
+        let mut hashed = b"vsh-journal-header-v2".to_vec();
+        hashed.extend_from_slice(&len.to_le_bytes());
+        let mut bytes = len.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&Sha256::digest(&hashed)[..4]);
+        bytes.extend_from_slice(b"the start of a long payload");
+
+        // The record runs past the end of the input: an interrupted append.
+        let decoded = decode(&bytes);
+        assert!(decoded.records.is_empty());
+        assert_eq!(decoded.accepted, 0);
+        assert_eq!(decoded.tail, Tail::Torn);
+
+        // The same header with a bit of its high half changed is damage.
+        let mut damaged = bytes.clone();
+        damaged[4] ^= 0x01;
+        assert_eq!(decode(&damaged).tail, Tail::Damaged);
     }
 
     /// A tail of zero bytes is not a record cut short: its header fails the
@@ -846,7 +885,7 @@ mod tests {
     /// append looks like, so it is torn, and the arithmetic must not wrap.
     #[test]
     fn a_good_header_for_the_longest_payload_is_torn_without_overflow() {
-        let length_field = u32::MAX.to_le_bytes();
+        let length_field = u64::MAX.to_le_bytes();
         let mut bytes = length_field.to_vec();
         bytes.extend_from_slice(&header_check(&length_field));
         bytes.extend_from_slice(&[7; 40]);

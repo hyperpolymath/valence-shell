@@ -54,9 +54,11 @@
    classified `torn`. How unlikely that is depends on the strength of the
    header check, about which nothing is assumed here.
 
-   `Frameable p` says the header can carry the length of `p`. With a 4-byte
-   length field this is `length p < 2^32`; the writer must refuse longer
-   payloads.
+   `Frameable p` says the header can carry the length of `p`. The Rust
+   format's length field is 8 bytes (ruling OD-65, 2026-12-07; it was 4
+   before), so this is `length p < 2^64`, which every payload that fits in
+   memory meets; the writer refuses longer ones. Nothing here depends on the
+   width: `hdr-length` fixes a width, and the theorems hold for any.
 
    Added 2026-11-17 for route-plan Phase C (journal redesign), step C1.
    `classify` and its theorems were added the same day, with the header

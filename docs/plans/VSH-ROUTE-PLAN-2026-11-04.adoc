@@ -403,6 +403,36 @@ Unix* (2026-12-07).
 macOS test jobs failed on those two tests. The option said they would run on
 Linux only; they are left out on Apple systems only, so the BSDs keep them.
 `spawn_sh_passes_arguments_byte_for_byte` checks the step the two tests share. Made in valence-shell#258 and carried into #255 (`bf51ba0`).
+valence-shell#259 renames it `sh_command_passes_arguments_byte_for_byte`, after
+valence-shell#257 replaced `spawn_sh` with `sh_command`. #232's test of a
+directory whose name is not UTF-8 follows the same rule (`9122b4d`).
+
+|*OD-65* |*The journal record's length field is 64 bits, changed on #230*
+(2026-12-07).
+|A review of #230 found that a compaction, which writes the whole retained
+history as one record, cannot be framed once that history holds more than
+4 GiB (the old contents of many large files, for example), and every later save
+then tried the same record and failed. Chosen over leaving it to C4, whose
+store for old contents takes the bytes out of the history. A record's header is
+now an 8-byte length and a 4-byte check of it, and the header tag is
+`vsh-journal-header-v2`, so a journal in the old format is refused at its first
+record, not misread; only development builds of #230 wrote one. The Agda
+model's theorems hold for any fixed header width and are unchanged. A snapshot
+over 4 GiB is still built in memory in one piece.
+
+|*OD-66* |*The retry gap in making the session root durable is closed in C3's
+state directory* (2026-12-07).
+|On #230, if the shell makes its root and syncing the parent fails, it stops
+with an error and leaves the directory. The next start finds the directory and
+does not sync it again, so records can be reported saved while a power loss
+could still remove the root and the journal in it. C3 moves the journal into
+the state directory, whose creation is made to handle this retry, with a
+failure-injection test. Until then it is a known limit of #230.
+
+|*OD-67* |*Before any C3 code, a ruling says where the shell's state lives*
+(2026-12-07).
+|C4's store for old contents will live in the same place, and the choice may
+serve other tools of the estate. The options go to the owner with the selector.
 |===
 
 '''''
@@ -1349,7 +1379,8 @@ Limits:
   at random that is about one case in 2^32.
 * A tail of zero bytes is outside the crash model. Some storage can leave one
   after a power loss. It is reported as damage once it holds a whole header
-  (8 bytes; before the check, 36), and the shell then refuses to start until
+  (8 bytes; before the check, 36; 12 since the 8-byte length of OD-65), and
+  the shell then refuses to start until
   the file is repaired by hand, because the recovery command (C5) is not
   built. Whether such a tail should be read as an interrupted write is an
   open decision (section 14.5).
