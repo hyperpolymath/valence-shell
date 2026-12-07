@@ -6,7 +6,8 @@
 //! to n) and the 2026-11-17 review (hole o). Every reproduction below was
 //! re-run against `main` on 2026-11-17 and still failed. Hole p was found
 //! the same day, in the scrub that closed hole d
-//! (`docs/audits/2026-11-17-capstd-experiment.adoc`).
+//! (`docs/audits/2026-11-17-capstd-experiment.adoc`). Hole q was found on
+//! 2026-12-07, in the shell's own files.
 //!
 //! # How to read this file
 //!
@@ -39,11 +40,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Holes that are open today. See the module documentation.
-const KNOWN_OPEN: &[&str] = &["b", "o", "p"];
+const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q"];
 
 /// Every hole this file tests.
 const ALL_HOLES: &[&str] = &[
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
 ];
 
 /// Hold one hole's check against [`KNOWN_OPEN`].
@@ -539,6 +540,36 @@ fn hole_p_obliterate_scrubs_contents_saved_under_an_earlier_name() {
             Err(format!(
                 "the content saved under the earlier name is still in {holders:?}"
             ))
+        }
+    });
+}
+
+/// (q) The shell's own files are written by name, and a name in the
+/// session root can be a symbolic link. With `.vsh_state.json` a link to a
+/// file outside the root, the next save wrote the history over that file;
+/// `obliterate` appended its audit entry through a linked `.vsh-audit.log`
+/// the same way. Found 2026-12-07. By owner ruling OD-57 it closes when the
+/// shell's state moves outside the tree (route plan C3).
+#[test]
+fn hole_q_the_shells_own_files_are_not_written_through_a_link() {
+    hole("q", || {
+        let sandbox = Sandbox::new();
+        let state = sandbox.outside.join("state-victim");
+        let audit = sandbox.outside.join("audit-victim");
+        fs::write(&state, "ORIGINAL STATE\n").unwrap();
+        fs::write(&audit, "ORIGINAL AUDIT\n").unwrap();
+        symlink(&state, sandbox.root.join(".vsh_state.json")).unwrap();
+        symlink(&audit, sandbox.root.join(".vsh-audit.log")).unwrap();
+        sandbox.vsh("touch f\nobliterate f --force");
+        let changed: Vec<String> = [(&state, "ORIGINAL STATE\n"), (&audit, "ORIGINAL AUDIT\n")]
+            .into_iter()
+            .filter(|(path, original)| read(path) != *original)
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("files outside the root were written: {changed:?}"))
         }
     });
 }
