@@ -578,7 +578,7 @@ mod tests {
     // The two tests below make a file whose name is not UTF-8. Apple's file
     // systems (APFS, HFS+) refuse such a name ("Illegal byte sequence"), so
     // there the file cannot exist and the tests cannot be set up; they run on
-    // every other Unix. `spawn_sh_passes_arguments_byte_for_byte` checks the
+    // every other Unix. `sh_command_passes_arguments_byte_for_byte` checks the
     // step they share, on every Unix.
 
     /// A file named `bad\xff.bin` (not UTF-8) and a pattern that matches it.
@@ -632,7 +632,7 @@ mod tests {
     /// Unix, Apple's included, though a file name there cannot.
     #[cfg(unix)]
     #[test]
-    fn spawn_sh_passes_arguments_byte_for_byte() {
+    fn sh_command_passes_arguments_byte_for_byte() {
         use std::os::unix::ffi::OsStringExt;
         let temp_dir = TempDir::new().unwrap();
         let out = temp_dir.path().join("arg.bin");
