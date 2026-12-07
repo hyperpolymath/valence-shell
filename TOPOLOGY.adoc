@@ -54,7 +54,7 @@ COMPONENT                          STATUS              NOTES
 ─────────────────────────────────  ──────────────────  ─────────────────────────────────
 SHELL FEATURES (v0.9.0)
   Pipelines / Redirections         ██████████ 100%    All 8 redirect types, multi-stage pipes
-  Process Substitution             ██████████ 100%    FIFO implementation verified
+  Process Substitution             ██████████ 100%    pipes as /dev/fd/N, FIFO fallback (tested-only)
   Arithmetic / Variables           ██████████ 100%    Expansion, arrays, parameter ops
   Control Structures               ██████████ 100%    if/elif/else, while, for, case/esac
   Glob / Quote / Command Sub       ██████████ 100%    POSIX compliant
