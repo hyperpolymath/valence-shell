@@ -462,10 +462,9 @@ impl ShellState {
     fn prepare_root(root: &str) -> Result<PathBuf> {
         let root_path = PathBuf::from(root);
 
-        // Ensure root exists
-        if !root_path.exists() {
-            fs::create_dir_all(&root_path).context("Failed to create sandbox root")?;
-        }
+        // Ensure root exists. A root made here must survive a crash, or the
+        // records acknowledged in it go with it.
+        create_dir_durably(&root_path).context("Failed to create sandbox root")?;
 
         fs::canonicalize(&root_path).context("Failed to canonicalize sandbox root")
     }
@@ -632,6 +631,23 @@ impl ShellState {
     /// succeeds saves the whole state again and puts that right.
     pub fn is_saved(&self) -> bool {
         !self.rewrite_pending
+    }
+
+    /// If a write to the saved state has failed, save the whole state now.
+    ///
+    /// Returns whether anything was written: `false` when the saved state
+    /// already holds everything.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the state still cannot be written. It stays unsaved, and
+    /// the next write that succeeds saves it.
+    pub fn save_pending(&mut self) -> Result<bool> {
+        if !self.rewrite_pending {
+            return Ok(false);
+        }
+        self.rewrite_journal()?;
+        Ok(true)
     }
 
     /// How many operations at the front of the history may be dropped: all
@@ -1573,6 +1589,48 @@ fn append_event(storage: &mut dyn Storage, event: &EventRef<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Create `dir` and those of its ancestors that are missing, and make the
+/// entry of each new directory durable by syncing the directory that holds
+/// it.
+///
+/// Syncing a file, or the directory the file is in, does not make the
+/// entry of a directory just created durable. Without this, a crash soon
+/// after the shell made its root could take the root away, with every
+/// record already reported saved in it.
+///
+/// Returns the directories that were synced, outermost first.
+fn create_dir_durably(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    let mut next = Some(dir);
+    while let Some(path) = next {
+        if path.as_os_str().is_empty() || path.exists() {
+            break;
+        }
+        missing.push(path);
+        next = path.parent();
+    }
+
+    let mut synced = Vec::new();
+    for path in missing.into_iter().rev() {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            // Made by another process in the meantime. Its entry is synced
+            // all the same.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if cfg!(unix) {
+            fs::File::open(parent)?.sync_all()?;
+            synced.push(parent.to_path_buf());
+        }
+    }
+    Ok(synced)
+}
+
 /// Resolve `path` against the sandbox `root`, clamping any `..` traversal so
 /// the result never escapes `root`.
 ///
@@ -2391,6 +2449,30 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    /// A root the shell has to make is made one level at a time, and the
+    /// directory holding each new level is synced. Which directories are
+    /// synced is what this checks; that a sync survives a power loss is
+    /// the operating system's part.
+    #[test]
+    fn test_a_new_root_is_made_durable_level_by_level() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("a").join("b").join("c");
+
+        let synced = create_dir_durably(&root).unwrap();
+
+        assert!(root.is_dir());
+        assert_eq!(
+            synced,
+            [
+                base.path().to_path_buf(),
+                base.path().join("a"),
+                base.path().join("a").join("b"),
+            ]
+        );
+        // A root that exists is left alone.
+        assert!(create_dir_durably(&root).unwrap().is_empty());
+    }
+
     #[test]
     fn test_newer_snapshot_version_is_refused() {
         let root = persisted_root();
@@ -2406,12 +2488,18 @@ mod tests {
         assert!(message.contains("newer than this vsh"), "{message}");
     }
 
-    /// `.vsh_state.json` exactly as `main` wrote it before the journal:
+    /// `.vsh_state.json` as `main` wrote it before the journal:
     /// pretty-printed, no version, undo data as a number array.
+    ///
+    /// The ids are written as version-8 UUIDs, because the estate's check
+    /// of UUID literals (ADR-008) accepts no other version. The shell
+    /// makes its ids with `Uuid::new_v4`, so a real file holds version-4
+    /// ids; [`LEGACY_IDS`] and
+    /// `test_legacy_state_with_ids_the_shell_made_is_converted` cover that.
     const LEGACY_STATE: &str = r#"{
   "history": [
     {
-      "id": "11111111-1111-4111-8111-111111111111",
+      "id": "11111111-1111-8111-8111-111111111111",
       "op_type": "Mkdir",
       "path": "project",
       "timestamp": "2026-10-01T09:30:00.123456789Z",
@@ -2421,21 +2509,21 @@ mod tests {
       "undone_by": null
     },
     {
-      "id": "22222222-2222-4222-8222-222222222222",
+      "id": "22222222-2222-8222-8222-222222222222",
       "op_type": "DeleteFile",
       "path": "project/notes.txt",
       "timestamp": "2026-10-01T09:31:00Z",
       "transaction_id": null,
       "undo_data": [104, 105, 10],
       "undone": true,
-      "undone_by": "33333333-3333-4333-8333-333333333333"
+      "undone_by": "33333333-3333-8333-8333-333333333333"
     },
     {
-      "id": "44444444-4444-4444-8444-444444444444",
+      "id": "44444444-4444-8444-8444-444444444444",
       "op_type": "CreateFile",
       "path": "project/draft.txt",
       "timestamp": "2026-10-01T09:32:00Z",
-      "transaction_id": "55555555-5555-4555-8555-555555555555",
+      "transaction_id": "55555555-5555-8555-8555-555555555555",
       "undo_data": null,
       "undone": false,
       "undone_by": null
@@ -2443,7 +2531,7 @@ mod tests {
   ],
   "transactions": [
     {
-      "id": "66666666-6666-4666-8666-666666666666",
+      "id": "66666666-6666-8666-8666-666666666666",
       "name": "earlier",
       "started": "2026-10-01T09:00:00Z",
       "operations": [],
@@ -2451,14 +2539,52 @@ mod tests {
     }
   ],
   "active_transaction": {
-    "id": "55555555-5555-4555-8555-555555555555",
+    "id": "55555555-5555-8555-8555-555555555555",
     "name": "draft",
     "started": "2026-10-01T09:31:30Z",
-    "operations": ["44444444-4444-4444-8444-444444444444"],
+    "operations": ["44444444-4444-8444-8444-444444444444"],
     "committed": false
   },
   "previous_dir": "/home/someone"
 }"#;
+
+    /// The ids in [`LEGACY_STATE`], in the order they first appear.
+    const LEGACY_IDS: [&str; 6] = [
+        "11111111-1111-8111-8111-111111111111",
+        "22222222-2222-8222-8222-222222222222",
+        "33333333-3333-8333-8333-333333333333",
+        "44444444-4444-8444-8444-444444444444",
+        "55555555-5555-8555-8555-555555555555",
+        "66666666-6666-8666-8666-666666666666",
+    ];
+
+    /// A state file the shell wrote holds ids made as the shell makes them,
+    /// by `Uuid::new_v4`. The conversion keeps each one, and keeps what
+    /// each one refers to.
+    #[test]
+    fn test_legacy_state_with_ids_the_shell_made_is_converted() {
+        let made: Vec<Uuid> = LEGACY_IDS.iter().map(|_| Uuid::new_v4()).collect();
+        let text = LEGACY_IDS
+            .iter()
+            .zip(&made)
+            .fold(LEGACY_STATE.to_string(), |text, (old, new)| {
+                text.replace(old, &new.to_string())
+            });
+        assert!(made.iter().all(|id| id.get_version_num() == 4));
+        let root = persisted_root();
+        fs::write(root.path().join(LEGACY_STATE_FILE_NAME), &text).unwrap();
+
+        let state = reopen(&root);
+
+        let ids: Vec<Uuid> = state.history.iter().map(|op| op.id).collect();
+        assert_eq!(ids, [made[0], made[1], made[3]]);
+        assert_eq!(state.history[1].undone_by, Some(made[2]));
+        assert_eq!(state.history[2].transaction_id, Some(made[4]));
+        assert_eq!(state.transactions[0].id, made[5]);
+        let txn = state.active_transaction.as_ref().unwrap();
+        assert_eq!(txn.id, made[4]);
+        assert_eq!(txn.operations, vec![made[3]]);
+    }
 
     #[test]
     fn test_legacy_state_file_is_converted_and_kept() {

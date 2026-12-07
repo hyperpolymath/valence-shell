@@ -580,3 +580,128 @@ fn a_removal_redone_inside_a_transaction_can_be_rolled_back() {
     assert!(state.active_transaction.is_none());
     assert_eq!(fs::read_to_string(&file).unwrap(), "kept across rollback\n");
 }
+
+/// Redoing an `unset` must keep the value it removes, as `unset` does, so
+/// that undoing the redo puts the value back. Before, the redo kept nothing
+/// and the undo left the variable unset.
+#[test]
+fn a_redone_unset_can_be_undone_with_its_value() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    state.set_variable_tracked("x".to_string(), "1".to_string());
+    state.unset_variable_tracked("x");
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(state.get_variable("x"), Some("1"));
+
+    commands::redo(&mut state, 1, false).unwrap();
+    assert_eq!(state.get_variable("x"), None);
+
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(state.get_variable("x"), Some("1"), "the value was lost");
+}
+
+/// A redone `unset` inside a transaction can be rolled back. Before, its
+/// record had no value, so rollback refused the whole transaction.
+#[test]
+fn a_transaction_with_a_redone_unset_can_be_rolled_back() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    state.set_variable_tracked("x".to_string(), "1".to_string());
+    state.unset_variable_tracked("x");
+    commands::undo(&mut state, 1, false).unwrap();
+
+    commands::begin_transaction(&mut state, "t").unwrap();
+    commands::redo(&mut state, 1, false).unwrap();
+    commands::rollback_transaction(&mut state).unwrap();
+    assert_eq!(state.get_variable("x"), Some("1"));
+}
+
+/// Redoing an `unset` of a variable that is no longer set changes nothing,
+/// so it records nothing, as `unset` does.
+#[test]
+fn redoing_an_unset_of_a_variable_that_is_not_set_records_nothing() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    state.set_variable_tracked("x".to_string(), "1".to_string());
+    state.unset_variable_tracked("x");
+    commands::undo(&mut state, 1, false).unwrap();
+    state.unset_variable("x"); // not a recorded change: the redo entry stays
+    let before = state.history.len();
+
+    commands::redo(&mut state, 1, false).unwrap();
+    assert_eq!(state.history.len(), before);
+}
+
+/// A redo that cannot do the change again (`chmod`, `chown`, a variable
+/// assignment) changes nothing, so it must record nothing. Before, it
+/// recorded a live operation with no data to reverse it, and `undo` then
+/// failed on that record and could not reach the operations before it.
+#[cfg(unix)]
+#[test]
+fn a_redo_that_changes_nothing_records_nothing() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    commands::touch(&mut state, "f", false).unwrap();
+    commands::touch(&mut state, "g", false).unwrap();
+    commands::chmod(&mut state, "600", "f", false).unwrap();
+    commands::undo(&mut state, 1, false).unwrap();
+    let before = state.history.len();
+
+    commands::redo(&mut state, 1, false).unwrap();
+    assert_eq!(state.history.len(), before, "nothing was redone");
+
+    // `undo` reaches the newest real change.
+    commands::undo(&mut state, 1, false).unwrap();
+    assert!(!root.path().join("g").exists());
+}
+
+/// The same inside a transaction: a redo that changed nothing must not
+/// block the rollback of the changes that were made.
+#[cfg(unix)]
+#[test]
+fn a_redo_that_changes_nothing_does_not_block_a_rollback() {
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    commands::touch(&mut state, "f", false).unwrap();
+    commands::chmod(&mut state, "600", "f", false).unwrap();
+    commands::undo(&mut state, 1, false).unwrap();
+
+    commands::begin_transaction(&mut state, "t").unwrap();
+    commands::redo(&mut state, 1, false).unwrap();
+    commands::touch(&mut state, "h", false).unwrap();
+    commands::rollback_transaction(&mut state).unwrap();
+    assert!(!root.path().join("h").exists());
+}
+
+/// The redirection is set up before the command runs: `2> err` empties
+/// `err` at once. If the command then fails, that change still needs its
+/// record, or undo cannot put the old contents back. Before, a command that
+/// failed (an `rm` of a missing file, say) left no record.
+#[test]
+fn a_command_that_fails_keeps_the_record_of_its_redirection() {
+    use vsh::redirection::{capture_and_redirect, Redirection};
+    let root = TempDir::new().unwrap();
+    let mut state = open(&root);
+    fs::write(root.path().join("err"), "precious").unwrap();
+    let redirects = [Redirection::ErrorOutput {
+        file: "err".to_string(),
+    }];
+
+    let outcome = capture_and_redirect(&redirects, &mut state, |_| {
+        anyhow::bail!("the command failed")
+    });
+
+    assert!(outcome.is_err());
+    assert_eq!(fs::read_to_string(root.path().join("err")).unwrap(), "");
+    let kept: Vec<&[u8]> = state
+        .history
+        .iter()
+        .filter(|op| op.op_type == OperationType::FileTruncated)
+        .filter_map(|op| op.undo_data.as_deref())
+        .collect();
+    assert_eq!(
+        kept,
+        [&b"precious"[..]],
+        "the truncation of err has no record"
+    );
+}

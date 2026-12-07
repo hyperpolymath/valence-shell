@@ -58,13 +58,31 @@ where
     // Setup redirections (validates, opens files, records original state)
     let redirect_setup = RedirectSetup::setup(redirects, state)?;
 
+    // The set-up has already emptied or created each output file, so its
+    // changes are recorded whatever becomes of the command. A command that
+    // failed (an `rm` of a missing file, say) left the file emptied with no
+    // record, and undo could not put its contents back.
+    let outcome = run_into_redirects(&resolved_redirects, state, &mut f);
+    let recorded = redirect_setup.record_for_undo(state);
+    outcome?;
+    recorded
+}
+
+/// Run `f`, and write what it prints to standard output to the
+/// standard-output targets in `resolved`.
+fn run_into_redirects<F>(
+    resolved: &[(Redirection, PathBuf)],
+    state: &mut ShellState,
+    f: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ShellState) -> Result<()>,
+{
     // Only a redirection of standard output needs the output captured.
     // With `2> file` or `< file` alone, capturing it threw it away:
     // `echo hi 2>err` printed nothing.
-    if resolved_redirects.is_empty() {
-        f(state)?;
-        redirect_setup.record_for_undo(state)?;
-        return Ok(());
+    if resolved.is_empty() {
+        return f(state);
     }
 
     // Capture stdout
@@ -79,10 +97,10 @@ where
     drop(buffer); // Release stdout
 
     // Write to redirect targets
-    for (redirect, path) in resolved_redirects {
+    for (redirect, path) in resolved {
         match redirect {
             Redirection::Output { .. } | Redirection::BothOutput { .. } => {
-                fs::write(&path, &output)
+                fs::write(path, &output)
                     .with_context(|| format!("Failed to write to: {}", path.display()))?;
             }
 
@@ -90,7 +108,7 @@ where
                 let mut f = OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&path)
+                    .open(path)
                     .with_context(|| format!("Failed to open for append: {}", path.display()))?;
                 f.write_all(output.as_bytes())?;
             }
@@ -98,9 +116,6 @@ where
             _ => {} // Filtered out above
         }
     }
-
-    // Record modifications for undo
-    redirect_setup.record_for_undo(state)?;
 
     Ok(())
 }
@@ -403,10 +418,21 @@ impl RedirectSetup {
         Ok(())
     }
 
-    /// Record all modifications as undoable operations
+    /// Record all modifications as undoable operations.
+    ///
+    /// Each file was changed when the redirection was set up, so each
+    /// change is recorded, in order, even when a record cannot be saved.
+    /// Stopping at the first such record dropped the ones after it, and
+    /// undo never learnt of those files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`crate::state::NotRecorded`] error, once every
+    /// record is made.
     pub fn record_for_undo(self, state: &mut ShellState) -> Result<()> {
         use crate::state::{Operation, OperationType};
 
+        let mut unsaved = None;
         // Clone modifications to avoid moving out of Drop type
         for modification in self.modifications.clone() {
             let (op_type, path, undo_data) = match modification {
@@ -450,10 +476,15 @@ impl RedirectSetup {
                 op = op.with_undo_data(data);
             }
 
-            state.record_operation(op)?;
+            if let Err(e) = state.record_operation(op) {
+                unsaved.get_or_insert(e);
+            }
         }
 
-        Ok(())
+        match unsaved {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 }
 

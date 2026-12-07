@@ -108,3 +108,34 @@ fn a_cd_that_succeeds_still_records_where_it_came_from() {
         "`cd -` should return to the root"
     );
 }
+
+/// The same failed `cd`, with `cd -` run by the same shell. A test across a
+/// restart cannot tell a previous directory that was set and not saved from
+/// one that was never set: both read back as unset. In one shell, `cd -`
+/// must go back to the directory the last `cd` that succeeded came from.
+#[test]
+fn a_cd_that_fails_keeps_the_previous_directory_in_the_same_shell() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    fs::set_permissions(root.path(), Permissions::from_mode(0o777)).expect("open the root");
+    let inner = root.path().join("inner");
+    fs::create_dir(&inner).expect("create the directory");
+    fs::set_permissions(&inner, Permissions::from_mode(0o777)).expect("open the directory");
+    let locked = inner.join("locked");
+    fs::create_dir(&locked).expect("create the directory");
+    fs::set_permissions(&locked, Permissions::from_mode(0o000)).expect("lock the directory");
+
+    let run = vsh(root.path(), "cd inner\ncd locked\ncd -\npwd");
+
+    fs::set_permissions(&locked, Permissions::from_mode(0o755)).expect("unlock the directory");
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let last = stdout.lines().last().unwrap_or("");
+    let expected = fs::canonicalize(root.path()).expect("canonical root");
+    assert_eq!(
+        Path::new(last),
+        expected,
+        "`cd -` should return to the root, where the last cd that succeeded \
+         came from; stdout: {stdout}, stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

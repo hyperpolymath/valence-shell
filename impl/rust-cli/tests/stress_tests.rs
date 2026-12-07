@@ -669,6 +669,17 @@ fn time_to_roll_back(operations: usize) -> std::time::Duration {
     taken
 }
 
+/// How many times `stress_rollback_of_a_long_transaction` times each length.
+const RUNS: usize = 3;
+
+/// The shortest of [`RUNS`] timings of [`time_to_roll_back`].
+fn shortest_time_to_roll_back(operations: usize) -> std::time::Duration {
+    (0..RUNS)
+        .map(|_| time_to_roll_back(operations))
+        .min()
+        .expect("RUNS is not zero")
+}
+
 /// Rolling back a long transaction takes time in proportion to its length.
 ///
 /// The check that every operation of the transaction is still in the
@@ -681,12 +692,17 @@ fn time_to_roll_back(operations: usize) -> std::time::Duration {
 /// machine is. Twice the operations should take about twice the time; with
 /// the scans it took three times as long (measured 2026-11-17, 30,000 and
 /// 60,000 operations: a ratio of 3.06 with the scans and 1.73 without).
+///
+/// Each length is timed [`RUNS`] times and the shortest run is compared. A
+/// pause of the machine (another job, the scheduler) only makes a run
+/// longer, so one slow run cannot fail the test, while work that grows with
+/// the square of the transaction shows in every run.
 #[test]
 #[ignore]
 fn stress_rollback_of_a_long_transaction() {
     const SHORT: usize = 30_000;
-    let short = time_to_roll_back(SHORT);
-    let long = time_to_roll_back(2 * SHORT);
+    let short = shortest_time_to_roll_back(SHORT);
+    let long = shortest_time_to_roll_back(2 * SHORT);
     let ratio = long.as_secs_f64() / short.as_secs_f64();
 
     println!(

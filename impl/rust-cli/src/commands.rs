@@ -1047,15 +1047,24 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
             }
         };
 
-        if let Err(e) = redo_one(state, &op, verbose) {
-            // Nothing was redone. Keep the entry, so that the redo can be
-            // tried again once the cause is fixed. An entry of a kind that
-            // can never be redone is dropped, or it would block the ones
-            // behind it for the rest of the session.
-            if can_be_redone(op.op_type) {
-                state.redo_stack.push_front(op);
+        let redone = match redo_change(state, &op) {
+            Ok(redone) => redone,
+            Err(e) => {
+                // Nothing was redone. Keep the entry, so that the redo can
+                // be tried again once the cause is fixed. An entry of a kind
+                // that can never be redone is dropped, or it would block the
+                // ones behind it for the rest of the session.
+                if can_be_redone(op.op_type) {
+                    state.redo_stack.push_front(op);
+                }
+                return Err(e);
             }
-            return Err(e);
+        };
+
+        // The change is made, so the entry is used up, whether or not the
+        // record can be saved. Put back, it would be redone a second time.
+        if let Some(record) = redone {
+            record_redo(state, &op, record, verbose)?;
         }
     }
 
@@ -1073,15 +1082,23 @@ fn can_be_redone(op_type: OperationType) -> bool {
     )
 }
 
-/// Do one undone operation again and record it. On an error nothing has
-/// been recorded.
-fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()> {
+/// Make the change of one undone operation again, and return the record
+/// that can undo it. On an error nothing has been changed.
+///
+/// Returns `None` when no change is made: `chmod`, `chown` and a variable
+/// assignment keep no record of what they set, so they cannot be redone,
+/// and an `unset` of a variable that is no longer set has nothing to do.
+/// Nothing is recorded for them. A record of a change that was not made
+/// would have no data to reverse it, and `undo` and `rollback` would stop
+/// on it.
+fn redo_change(state: &mut ShellState, op: &Operation) -> Result<Option<Operation>> {
     let path = state.resolve_path(&op.path);
 
     // The record this redo writes must be able to undo it. A removal or a
     // truncation needs the contents as they are now, read before the file
     // is touched. A copy, a link and an unlink need what the first record
-    // carried (the source path or the link target).
+    // carried (the source path or the link target). An `unset` needs the
+    // value it removes, kept as `unset` keeps it.
     let undo_data: Option<Vec<u8>> = match op.op_type {
         // Read as `rm` and a truncating redirection do: without changing
         // the file's access time where the system allows it.
@@ -1092,6 +1109,13 @@ fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()>
         OperationType::CopyFile | OperationType::Symlink | OperationType::Unlink => {
             op.undo_data.clone()
         }
+        OperationType::UnsetVariable => match state.variables.get(&op.path) {
+            None => return Ok(None),
+            Some(value) => Some(
+                serde_json::to_vec(&Some(value))
+                    .context("Redo: could not keep the variable's value")?,
+            ),
+        },
         _ => None,
     };
 
@@ -1158,15 +1182,13 @@ fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()>
             fs::remove_file(&path).context("Redo unlink failed")?;
         }
         OperationType::SetVariable => {
-            // Redo set: re-apply the variable value
-            // The undo_data stores the PREVIOUS value, not the new one.
-            // For redo, we need the value that was set, but we don't have it.
-            // Redo of SetVariable is a no-op — variable state has moved on.
-            // This is correct: variable redo is best-effort; filesystem redo is exact.
+            // The record keeps the value before the assignment, not the
+            // value assigned, so the assignment cannot be made again.
             println!(
                 "{}",
                 "Variable set cannot be exactly redone (state-dependent)".bright_yellow()
             );
+            return Ok(None);
         }
         OperationType::UnsetVariable => {
             // Redo unset: unset the variable again
@@ -1179,6 +1201,7 @@ fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()>
                 "{}",
                 "chmod cannot be exactly redone (state-dependent)".bright_yellow()
             );
+            return Ok(None);
         }
         OperationType::Chown => {
             // Redo chown: cannot exactly redo without storing new uid:gid
@@ -1186,6 +1209,7 @@ fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()>
                 "{}",
                 "chown cannot be exactly redone (state-dependent)".bright_yellow()
             );
+            return Ok(None);
         }
         OperationType::HardwareErase | OperationType::Obliterate => {
             // Cannot redo - irreversible operations
@@ -1198,8 +1222,23 @@ fn redo_one(state: &mut ShellState, op: &Operation, verbose: bool) -> Result<()>
 
     let mut new_op = Operation::new(op.op_type, op.path.clone(), None);
     new_op.undo_data = undo_data;
-    let new_id = new_op.id;
-    state.record_redo_operation(new_op)?;
+    Ok(Some(new_op))
+}
+
+/// Record a redone change, and report it.
+///
+/// # Errors
+///
+/// Returns [`crate::state::NotRecorded`] if the record could not be saved.
+/// The change is made all the same.
+fn record_redo(
+    state: &mut ShellState,
+    op: &Operation,
+    record: Operation,
+    verbose: bool,
+) -> Result<()> {
+    let new_id = record.id;
+    state.record_redo_operation(record)?;
 
     println!(
         "{} {} {}",
@@ -1410,6 +1449,10 @@ fn rollback_blocker(op: &crate::state::Operation) -> Option<String> {
 /// the rollback is refused and nothing is changed. That check reads only
 /// the operation records, not the disk.
 ///
+/// If an earlier change could not be saved, rollback saves it first. If
+/// the state still cannot be written, nothing is reversed: the saved state
+/// is never let fall more than one change behind the disk.
+///
 /// The transaction is closed only when every operation has been reversed.
 /// If a reversal fails on the disk, the transaction stays open: run
 /// `rollback` again once the cause is fixed, or `commit` to keep what
@@ -1433,6 +1476,30 @@ fn rollback_blocker(op: &crate::state::Operation) -> Option<String> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
+    // A change may be made on the disk but missing from the saved state:
+    // the last reversal of a rollback that stopped, or the close of one
+    // that finished. Save it before anything else. Reversing more while the
+    // saved state is behind would put it further behind; and a rollback
+    // whose close could not be saved is saved by running it again.
+    match state.save_pending() {
+        Ok(true) => println!(
+            "{}",
+            "Saved the changes that could not be saved before".bright_green()
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!(
+                "{} the saved state is behind the disk, and it still cannot be \
+                 written ({e:#}). Nothing was reversed.",
+                "Rollback refused:".bright_red()
+            );
+            anyhow::bail!(
+                "Transaction rollback refused: the saved state could not be written. \
+                 Nothing was reversed"
+            )
+        }
+    }
+
     let Some(txn_id) = state.active_transaction.as_ref().map(|txn| txn.id) else {
         println!("{}", "Nothing to rollback".bright_yellow());
         return Ok(());
