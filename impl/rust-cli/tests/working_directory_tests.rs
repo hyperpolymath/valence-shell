@@ -265,6 +265,12 @@ fn a_redirected_ls_lists_the_working_directory() {
 /// cannot be named there: an operation in it would be recorded under a
 /// different path, and undo would act on that one. So the shell does not
 /// enter it. A typed name is always text; this is reached through a link.
+///
+/// Apple's file systems (APFS, HFS+) refuse a name that is not UTF-8
+/// ("Illegal byte sequence"), so there such a directory cannot exist, the
+/// case cannot arise, and the test cannot be set up. It runs on every other
+/// Unix (owner ruling OD-64).
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn a_directory_whose_name_is_not_text_is_not_entered() {
     use std::ffi::OsStr;
