@@ -29,11 +29,22 @@ fn vsh(root: &Path, script: &str) -> Output {
     // reach the build directory (a checkout under a private home directory,
     // for one). Give that user a copy it can run. The directory is removed
     // when this function returns, after the shell has finished.
+    //
+    // `cp` makes the copy, not `fs::copy`. The tests run on several threads,
+    // and a child that another thread forks keeps every descriptor of this
+    // process until it calls exec. If this process held the copy open for
+    // writing at that moment, running the copy would fail with ETXTBSY
+    // ("Text file busy"). Only `cp` ever holds it open.
     let staged = as_root.then(|| {
         let dir = tempfile::tempdir().expect("directory for a copy of the shell");
         fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).expect("open it");
         let copy = dir.path().join("vsh");
-        fs::copy(built, &copy).expect("copy the built shell");
+        let copied = Command::new("cp")
+            .arg(built)
+            .arg(&copy)
+            .status()
+            .expect("run cp");
+        assert!(copied.success(), "copy the built shell");
         fs::set_permissions(&copy, Permissions::from_mode(0o755)).expect("make it runnable");
         (dir, copy)
     });
