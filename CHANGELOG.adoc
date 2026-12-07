@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Fixed — 2026-12-07 (process substitution leaves nothing behind, #245)
+
+- `<(cmd)` and `>(cmd)` are anonymous pipes named `/dev/fd/N`, as in bash,
+  where `/dev/fd` works (Linux, macOS). Nothing is made in `/tmp`. Before,
+  each was a FIFO `/tmp/vsh-fifo-*`, and a background job that still ran
+  when the shell exited left its FIFO there for good.
+- A substitution that its command never reads or writes ends when that
+  command ends: `sh -c 'sleep 1' sh <(yes) &` no longer leaves `yes`
+  blocked after the job. The shell's end of each pipe is close-on-exec
+  except while the command that uses it starts, and the shell closes its
+  copy as soon as a background job has started, so the pipe belongs to the
+  job and the substitution alone.
+- `echo <(pwd)` prints `/dev/fd/N`. A program that opens the same path twice
+  reads the same pipe both times, as in bash.
+- Where `/dev/fd` is missing (FreeBSD without fdescfs), a FIFO is still
+  used. Its command now removes it as soon as both ends are open. A FIFO
+  that a job still running at exit never opens is left behind there.
+- The timing race in `background_job_reaper_tests` (the FIFO of an ended
+  job still present at the next command under load) is gone with the FIFO.
+
 === Fixed — 2026-12-07 (main builds again after #233)
 
 - Main did not build after #233 was merged: the `vsh` library failed with

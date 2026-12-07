@@ -2187,7 +2187,7 @@ pub fn expand_with_process_sub(
             proc_sub.start(state)?;
 
             // Add FIFO path to result
-            result.push_str(&proc_sub.fifo_path.to_string_lossy());
+            result.push_str(&proc_sub.path.to_string_lossy());
             process_subs.push(proc_sub);
         } else if ch == '>' && chars.peek() == Some(&'(') {
             // Output process substitution: >(cmd)
@@ -2203,7 +2203,7 @@ pub fn expand_with_process_sub(
             proc_sub.start(state)?;
 
             // Add FIFO path to result
-            result.push_str(&proc_sub.fifo_path.to_string_lossy());
+            result.push_str(&proc_sub.path.to_string_lossy());
             process_subs.push(proc_sub);
         } else {
             // Not a process substitution, pass through to expand_with_command_sub
