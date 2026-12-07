@@ -7,11 +7,10 @@ on:
       - 'impl/rust-cli/**'
       - 'proofs/lean4/**'
       - '.github/workflows/rust-cli.yml'
+  # Every pull request, with no path filter: `CI gate` is a required
+  # check (owner ruling OD-60), and a filtered-out pull request would
+  # wait for it forever.
   pull_request:
-    paths:
-      - 'impl/rust-cli/**'
-      - 'proofs/lean4/**'
-      - '.github/workflows/rust-cli.yml'
 
 permissions:
   actions: read
