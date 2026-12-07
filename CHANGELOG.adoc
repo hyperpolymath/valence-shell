@@ -171,9 +171,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `redo` that fails records nothing and stays on the redo stack. This holds
   per entry: `redo N` that fails on a later entry keeps the earlier entries
   redone and recorded, and stops with the failed entry on the stack. It also
-  leaves the filesystem as it found it, including when a file write fails
+  puts back the content and length of what it changed (not the timestamps), including when a file write fails
   part-way: the partial file is removed, the overwritten bytes are put back,
-  or the partial append is cut off. The one exception is when that clean-up
+  or the partial append is cut off (only if nothing else wrote to the file in
+  the meantime: a partial append is then left in place and the error says
+  so). The one exception is when that clean-up
   fails too (an I/O error, or no space on a copy-on-write filesystem): the
   file is then left changed, the error says so, and a retry would record the
   damaged content as undo data. `redo` of

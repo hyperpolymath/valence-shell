@@ -489,8 +489,10 @@ developments state single-step and sequence undo, with no redo stack.
 | Model statement (Idris2) | What it says
 
 | `+undoRedoIdentity+`
-| `+undo (execute op s) >>= redo = Just (execute op s)+`. The equality is on
-the whole `+UndoState+`: filesystem, undo stack and redo stack.
+| Given `+Applicable op (current s)+`: `+undo (execute op s) >>= redo = Just (execute op s)+`.
+The equality is on the whole `+UndoState+`: filesystem, undo stack and redo
+stack. Without the premise it is false (for example `+OpMkdir+` over an
+existing file).
 
 | `+undoRedoUndoIdentity+`
 | Undo, redo, undo equals undo. Corollary of the above.
@@ -531,9 +533,10 @@ reverses the operation and kept on the in-memory redo entry
 with the reason.
 * A redo that fails records nothing and stays on the redo stack. This holds
 per entry: `+redo N+` that fails on a later entry keeps the earlier entries
-redone and recorded. It also leaves the filesystem as it found it, including when a file write fails
+redone and recorded. It also puts back the content and length of what it changed (not the timestamps), including when a file write fails
 part-way: the partial file is removed, the overwritten bytes are put back, or
-the partial append is cut off. The one exception is when that clean-up fails
+the partial append is cut off (only if nothing else wrote to the file in the
+meantime). The one exception is when that clean-up fails
 too (an I/O error, or no space on a copy-on-write filesystem): the file is
 then left changed, the error says so, and a retry would record the damaged
 content as undo data. That double failure is not tested; it needs fault

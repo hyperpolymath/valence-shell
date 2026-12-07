@@ -1685,12 +1685,50 @@ fn append_through(file: &mut fs::File, appended: &[u8]) -> std::result::Result<u
             cleanup: None,
         })?
         .len();
-    match file.write_all(appended) {
-        Ok(()) => Ok(original_size),
-        Err(error) => Err(WriteFailure {
-            error,
-            cleanup: file.set_len(original_size).err(),
-        }),
+    // Count what this call wrote, so a failure cuts off only that.
+    let mut written = 0usize;
+    while written < appended.len() {
+        match file.write(&appended[written..]) {
+            Ok(0) => {
+                let error = std::io::Error::from(std::io::ErrorKind::WriteZero);
+                return Err(WriteFailure {
+                    error,
+                    cleanup: cut_back_if_unchanged(file, original_size, written).err(),
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(WriteFailure {
+                    error,
+                    cleanup: cut_back_if_unchanged(file, original_size, written).err(),
+                })
+            }
+        }
+    }
+    Ok(original_size)
+}
+
+/// Cut off a failed append of `written` bytes, but only if the file is
+/// exactly `original_size + written` long: anything else means another
+/// writer has changed it, and cutting it back would remove that writer's
+/// bytes. In that case the partial append is left in place and an error says
+/// so. (A write between this check and the cut is not detected; redo assumes
+/// no other process writes the file at the same time.)
+fn cut_back_if_unchanged(
+    file: &fs::File,
+    original_size: u64,
+    written: usize,
+) -> std::io::Result<()> {
+    let now = file.metadata()?.len();
+    if now == original_size + written as u64 {
+        file.set_len(original_size)
+    } else {
+        Err(std::io::Error::other(format!(
+            "the file changed during the append ({} bytes, expected {}); the partial append was left in place",
+            now,
+            original_size + written as u64
+        )))
     }
 }
 
@@ -3524,6 +3562,26 @@ mod tests {
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         assert_eq!(append_through(&mut file, b"678").ok().unwrap(), 5);
         assert_eq!(fs::read(&path).unwrap(), b"12345678");
+    }
+
+    /// A failed append is cut off only when no one else wrote to the file.
+    #[test]
+    fn test_cut_back_if_unchanged() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("f");
+
+        // Only this call's 3 bytes after the original 5: cut back.
+        fs::write(&path, b"12345abc").unwrap();
+        let file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        cut_back_if_unchanged(&file, 5, 3).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"12345");
+
+        // Another writer added bytes too: nothing is removed.
+        fs::write(&path, b"12345abcOTHER").unwrap();
+        let file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let err = cut_back_if_unchanged(&file, 5, 3).unwrap_err();
+        assert!(err.to_string().contains("left in place"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), b"12345abcOTHER");
     }
 
     #[test]

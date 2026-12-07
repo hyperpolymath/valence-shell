@@ -27,8 +27,16 @@ const BINARY: &[u8] = &[
 
 fn setup() -> (TempDir, ShellState) {
     let temp = TempDir::new().expect("tempdir");
-    let state = ShellState::new(temp.path().to_str().expect("utf8")).expect("state");
+    let mut state = ShellState::new(temp.path().to_str().expect("utf8")).expect("state");
+    default_capture_limit(&mut state);
     (temp, state)
+}
+
+/// Use the default redo capture limit whatever the environment says: the
+/// shell variable is read before the environment, and a setting that is not
+/// a number gives the default.
+fn default_capture_limit(state: &mut ShellState) {
+    state.set_variable(commands::REDO_CAPTURE_LIMIT_VAR, "");
 }
 
 fn undo(state: &mut ShellState) {
@@ -200,6 +208,16 @@ fn chmod_symbolic_roundtrip_over_many_cycles() {
 
     undo(&mut state);
     assert_eq!(mode_of(&f), 0o1640);
+
+    // A mode change outside the history between undo and redo: redo puts
+    // back the mode the command produced (it does not apply `u+x` again,
+    // which would give 0o1700), and the next undo puts back the mode redo
+    // replaced.
+    set_mode(&f, 0o1600);
+    redo(&mut state);
+    assert_eq!(mode_of(&f), 0o1740, "redo restores the produced mode");
+    undo(&mut state);
+    assert_eq!(mode_of(&f), 0o1600, "undo restores the mode redo replaced");
 }
 
 /// Two stacked chmods: every intermediate mode comes back in order.
@@ -805,7 +823,7 @@ fn mixed_sequence_undo_all_redo_all_undo_all() {
 // The round-trip law, for every operation that can reach the history
 // ---------------------------------------------------------------------------
 
-/// Whole-sandbox comparison: every operation type is driven through the real
+/// Sandbox comparison (see `Entry`; `.vsh*` entries are left out): every operation type is driven through the real
 /// parse -> execute path, and the sandbox (kinds, bytes, modes, owners, link
 /// targets) plus the tracked shell variable is compared after each step.
 #[cfg(unix)]
@@ -894,7 +912,8 @@ mod laws {
 
     fn sandbox() -> (TempDir, ShellState) {
         let temp = TempDir::new().expect("tempdir");
-        let state = ShellState::new(temp.path().to_str().expect("utf8")).expect("state");
+        let mut state = ShellState::new(temp.path().to_str().expect("utf8")).expect("state");
+        super::default_capture_limit(&mut state);
         (temp, state)
     }
 
@@ -1141,26 +1160,35 @@ mod laws {
         assert_eq!(state.get_redo_stack().len(), 1, "the entry is kept");
     }
 
-    /// `0` removes the limit; unset, the default applies.
+    /// The default limit is 10 MiB: exactly 10 MiB is kept for redo and one
+    /// byte more is not. `0` removes the limit.
     #[test]
     fn capture_limit_zero_is_unlimited_and_default_is_ten_mebibytes() {
-        let size = commands::DEFAULT_REDO_CAPTURE_LIMIT as usize + 1;
-        for (setting, redo_works) in [(None, false), (Some("0"), true)] {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        for (setting, size, redo_works) in [
+            ("", TEN_MIB, true),
+            ("", TEN_MIB + 1, false),
+            ("0", TEN_MIB + 1, true),
+        ] {
             let (temp, mut state) = sandbox();
             let big = temp.path().join("big");
             fs::write(&big, vec![0xab_u8; size]).expect("write");
-            if let Some(setting) = setting {
-                state.set_variable(commands::REDO_CAPTURE_LIMIT_VAR, setting);
-            }
-            // External commands run in the process's directory, not the
-            // sandbox root, so the source is named absolutely.
-            run(&mut state, &format!("/bin/cat {} > new", big.display()));
+            state.set_variable(commands::REDO_CAPTURE_LIMIT_VAR, setting);
+            // Both names go through redirections, so both resolve under the
+            // sandbox root, whatever the process's directory or `TMPDIR`.
+            run(&mut state, "/bin/cat < big > new");
+            let new = temp.path().join("new");
+            assert_eq!(fs::metadata(&new).expect("new").len(), size as u64);
             commands::undo(&mut state, 1, false).expect("undo");
 
             let redone = commands::redo(&mut state, 1, false);
-            assert_eq!(redone.is_ok(), redo_works, "limit setting {setting:?}");
+            assert_eq!(
+                redone.is_ok(),
+                redo_works,
+                "limit setting {setting:?}, {size} bytes"
+            );
             if redo_works {
-                let restored = fs::read(temp.path().join("new")).expect("read");
+                let restored = fs::read(&new).expect("read");
                 assert!(restored == fs::read(&big).expect("read"), "bytes differ");
             }
         }
@@ -1227,9 +1255,13 @@ mod laws {
         let (temp, mut state) = sandbox();
         let root = temp.path();
         for line in lines {
-            if let Ok(command) = parse_command(line) {
-                let _ = command.execute(&mut state);
-            }
+            // Every generated line is valid syntax; one that does not parse
+            // would silently shrink the sequence, so it fails the case.
+            let command = parse_command(line)
+                .map_err(|e| TestCaseError::fail(format!("parse {line:?}: {e}")))?;
+            // A refusal at run time (a missing source, say) is expected and
+            // records nothing.
+            let _ = command.execute(&mut state);
         }
         let entries = state.history.len();
         let end = snapshot(root, &state);
