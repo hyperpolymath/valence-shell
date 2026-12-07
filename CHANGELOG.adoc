@@ -137,8 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `repo-deed` that passes the standards `deed_lint`. Fields with no mapping row
   are kept as comments, and every field's disposition, including the items
   that need owner input, is in `archive/a2ml-v1/MIGRATION-LEDGER.adoc`.
-  Addresses Hypatia SD004; SD007 stays open on one owner-policy line of
-  `.claude/CLAUDE.md` (ledger row U-2).
+  Addresses Hypatia SD004 and SD007. The last SD007 line, an owner-policy
+  row of `.claude/CLAUDE.md`, now points at the deed (ledger row U-2,
+  resolved 2026-11-17).
 
 === Changed — 2026-11-01 (assurance-boundary re-audit)
 
