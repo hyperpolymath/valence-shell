@@ -615,7 +615,11 @@ impl Command {
                 // double-lookup plus expect shape could panic and duplicated
                 // the lookup.
                 if let Some(func_def) = state.functions.get(&expanded_program).cloned() {
-                    let result = execute_function_call(&func_def, &expansion.lossy_fields(), state);
+                    // The commands of the body may open `/dev/fd/N`.
+                    let result =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            execute_function_call(&func_def, &expansion.lossy_fields(), state)
+                        });
                     expansion.cleanup();
                     return result;
                 }
@@ -624,20 +628,25 @@ impl Command {
 
                 // Execute main command
                 if *background {
-                    // Background execution
-                    match external::execute_external_background(
-                        &expanded_program,
-                        expanded_args,
-                        redirects,
-                        state,
-                    ) {
-                        // The job may open a FIFO later: the job table keeps
-                        // the substitutions and releases them when it reaps
-                        // the job.
+                    // Background execution. The job inherits the pipe ends
+                    // of its substitutions.
+                    let started =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            external::execute_external_background(
+                                &expanded_program,
+                                expanded_args,
+                                redirects,
+                                state,
+                            )
+                        });
+                    match started {
+                        // The job holds its own copy of each pipe end, and may
+                        // open a FIFO later: the job table closes the shell's
+                        // copies and reaps the children when it reaps the job.
                         Ok(job_id) => state
                             .jobs
                             .attach_process_subs(job_id, expansion.process_subs),
-                        // No job: nothing will open the FIFOs.
+                        // No job: nothing will use the substitutions.
                         Err(e) => {
                             eprintln!("{}: {}", expanded_program, e);
                             expansion.cleanup();
@@ -646,23 +655,27 @@ impl Command {
 
                     Ok(ExecutionResult::Success)
                 } else {
-                    // Foreground execution
-                    let exit_code = if redirects.is_empty() {
-                        // No redirections - use simple path
-                        external::execute_external(&expanded_program, expanded_args)
-                    } else {
-                        // Has redirections - use redirection-aware execution
-                        external::execute_external_with_redirects(
-                            &expanded_program,
-                            expanded_args,
-                            redirects,
-                            state,
-                        )
-                    }
-                    .unwrap_or_else(|e| {
-                        eprintln!("{}: {}", expanded_program, e);
-                        127
-                    });
+                    // Foreground execution. The program inherits the pipe
+                    // ends of its substitutions.
+                    let exit_code =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            if redirects.is_empty() {
+                                // No redirections - use simple path
+                                external::execute_external(&expanded_program, expanded_args)
+                            } else {
+                                // Has redirections - use redirection-aware execution
+                                external::execute_external_with_redirects(
+                                    &expanded_program,
+                                    expanded_args,
+                                    redirects,
+                                    state,
+                                )
+                            }
+                        })
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}: {}", expanded_program, e);
+                            127
+                        });
 
                     expansion.cleanup();
 
@@ -700,11 +713,14 @@ impl Command {
                     }
                 }
 
-                let exit_code = external::execute_pipeline(&expanded_stages, redirects, state)
-                    .unwrap_or_else(|e| {
-                        eprintln!("Pipeline error: {}", e);
-                        127
-                    });
+                // Every stage inherits the pipe ends of the substitutions.
+                let exit_code = crate::process_sub::while_inherited(&process_subs, || {
+                    external::execute_pipeline(&expanded_stages, redirects, state)
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Pipeline error: {}", e);
+                    127
+                });
 
                 crate::word::Expansion {
                     fields: Vec::new(),
