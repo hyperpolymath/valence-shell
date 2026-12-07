@@ -676,6 +676,36 @@ fn append_undo_never_grows_a_file_that_was_cut_shorter() {
     assert_eq!(read(&f), b"012");
 }
 
+/// Undo reads the file it is about to reverse, to keep it for redo. If the
+/// path has been replaced by a FIFO with no writer, that read must not wait
+/// for one: undo goes on, records that nothing was captured, and redo of the
+/// entry refuses.
+#[cfg(unix)]
+#[test]
+fn undo_does_not_block_on_a_path_replaced_by_a_fifo() {
+    let (temp, mut state) = setup();
+    let f = temp.path().join("f");
+    commands::touch(&mut state, "f", false).unwrap();
+    fs::remove_file(&f).unwrap();
+    let c_path = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+    // SAFETY: mkfifo reads a NUL-terminated path and changes no memory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = commands::undo(&mut state, 1, false).map_err(|e| e.to_string());
+        let _ = done.send((result, state));
+    });
+    let (result, mut state) = finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("undo blocked on the FIFO");
+    result.expect("undo");
+    assert!(f.symlink_metadata().is_err(), "undo removed the entry");
+
+    let err = commands::redo(&mut state, 1, false).expect_err("nothing to redo");
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // The mode of a file that undo deletes
 // ---------------------------------------------------------------------------
@@ -928,7 +958,13 @@ mod laws {
                 )
             },
             s("touch", |_, _| {}, "touch f"),
-            s("rm", |r, _| put(r, "f", 0o644), "rm f"),
+            // Created with the default mode, as undo recreates it, so the
+            // scenario does not depend on the umask.
+            s(
+                "rm",
+                |r, _| fs::write(r.join("f"), BINARY).expect("write"),
+                "rm f",
+            ),
             Scenario {
                 // Known undo defect: rm does not record the file's mode.
                 undo_is_exact: false,
@@ -1132,75 +1168,115 @@ mod laws {
 
     // -- random sequences ---------------------------------------------------
 
-    /// One command line over a four-name namespace. Symbolic links are left
-    /// out: `rm` and redirections follow them, and undo of those is a known,
-    /// separate defect that would mask what is tested here.
-    fn command_line() -> impl Strategy<Value = String> {
+    /// What a random sequence may contain besides the common commands.
+    #[derive(Clone, Copy)]
+    enum Mix {
+        /// `chmod`, and no `rm`/`rmdir`.
+        ModeChanges,
+        /// `rm` and `rmdir`, and no `chmod`.
+        Removals,
+    }
+
+    /// One command line over a four-name namespace.
+    ///
+    /// Symbolic links are left out: `rm` and redirections follow them, and
+    /// undo of those is a known, separate defect that would mask what is
+    /// tested here. `chmod` and `rm`/`rmdir` are never in the same sequence:
+    /// undo of `rm`/`rmdir` recreates with the default mode (a known undo
+    /// defect), so after `chmod 600 a; cp a b; rm a` the states undo visits
+    /// differ in mode from the ones redo rebuilds, for reasons that are not
+    /// redo's. Without `chmod`, every file and directory has the default mode
+    /// and that defect cannot show.
+    fn command_line(mix: Mix) -> impl Strategy<Value = String> {
         let name = prop::sample::select(vec!["a", "b", "c", "d"]);
         let mode = prop::sample::select(vec!["600", "644", "640", "755", "700", "u+x"]);
-        prop_oneof![
+        let common = prop_oneof![
             name.clone().prop_map(|n| format!("mkdir {n}")),
-            name.clone().prop_map(|n| format!("rmdir {n}")),
             name.clone().prop_map(|n| format!("touch {n}")),
-            name.clone().prop_map(|n| format!("rm {n}")),
             (name.clone(), name.clone()).prop_map(|(n, m)| format!("cp {n} {m}")),
             (name.clone(), name.clone()).prop_map(|(n, m)| format!("mv {n} {m}")),
-            (mode, name.clone()).prop_map(|(mode, n)| format!("chmod {mode} {n}")),
             (0..1000u32, name.clone()).prop_map(|(v, n)| format!("/bin/echo w{v} > {n}")),
-            (0..1000u32, name).prop_map(|(v, n)| format!("/bin/echo a{v} >> {n}")),
+            (0..1000u32, name.clone()).prop_map(|(v, n)| format!("/bin/echo a{v} >> {n}")),
             (0..5u32).prop_map(|v| format!("X={v}")),
             Just("unset X".to_string()),
             Just("export X".to_string()),
-        ]
+        ];
+        let specific = match mix {
+            Mix::ModeChanges => (mode, name)
+                .prop_map(|(mode, n)| format!("chmod {mode} {n}"))
+                .boxed(),
+            Mix::Removals => prop_oneof![
+                name.clone().prop_map(|n| format!("rmdir {n}")),
+                name.prop_map(|n| format!("rm {n}")),
+            ]
+            .boxed(),
+        };
+        prop_oneof![3 => common, 1 => specific]
+    }
+
+    /// Run `lines` (commands whose preconditions fail record nothing), then
+    /// undo everything, redo everything and undo everything again, one
+    /// history entry at a time.
+    ///
+    /// * Redo inverts undo: redoing back up to k entries gives the state
+    ///   undo left at k entries, and redoing all of them gives the state
+    ///   the sequence ended in.
+    /// * Undo is repeatable: the second pass of undos visits the same
+    ///   states as the first.
+    fn check_round_trip(lines: &[String]) -> Result<(), TestCaseError> {
+        let (temp, mut state) = sandbox();
+        let root = temp.path();
+        for line in lines {
+            if let Ok(command) = parse_command(line) {
+                let _ = command.execute(&mut state);
+            }
+        }
+        let entries = state.history.len();
+        let end = snapshot(root, &state);
+
+        // after_undo[k] is the state with k entries still applied.
+        let mut after_undo = vec![end.clone(); entries + 1];
+        for k in (0..entries).rev() {
+            commands::undo(&mut state, 1, false)
+                .map_err(|e| TestCaseError::fail(format!("undo to {k}: {e}")))?;
+            after_undo[k] = snapshot(root, &state);
+        }
+        for (k, want) in after_undo.iter().enumerate().skip(1) {
+            commands::redo(&mut state, 1, false)
+                .map_err(|e| TestCaseError::fail(format!("redo to {k}: {e}")))?;
+            prop_assert_eq!(&snapshot(root, &state), want, "redo to {} entries", k);
+        }
+        prop_assert_eq!(&snapshot(root, &state), &end);
+        for k in (0..entries).rev() {
+            commands::undo(&mut state, 1, false)
+                .map_err(|e| TestCaseError::fail(format!("second undo to {k}: {e}")))?;
+            prop_assert_eq!(
+                &snapshot(root, &state),
+                &after_undo[k],
+                "second undo to {} entries",
+                k
+            );
+        }
+        Ok(())
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
-        /// Run a random sequence (commands whose preconditions fail record
-        /// nothing), then undo everything, redo everything and undo
-        /// everything again, one history entry at a time.
-        ///
-        /// * Redo inverts undo: redoing back up to k entries gives the state
-        ///   undo left at k entries, and redoing all of them gives the state
-        ///   the sequence ended in.
-        /// * Undo is repeatable: the second pass of undos visits the same
-        ///   states as the first.
+        /// Random sequences with `chmod` (see [`check_round_trip`]).
         #[test]
-        fn random_sequences_round_trip(lines in prop::collection::vec(command_line(), 1..12)) {
-            let (temp, mut state) = sandbox();
-            let root = temp.path();
-            for line in &lines {
-                if let Ok(command) = parse_command(line) {
-                    let _ = command.execute(&mut state);
-                }
-            }
-            let entries = state.history.len();
-            let end = snapshot(root, &state);
+        fn random_sequences_with_mode_changes_round_trip(
+            lines in prop::collection::vec(command_line(Mix::ModeChanges), 1..12)
+        ) {
+            check_round_trip(&lines)?;
+        }
 
-            // after_undo[k] is the state with k entries still applied.
-            let mut after_undo = vec![end.clone(); entries + 1];
-            for k in (0..entries).rev() {
-                commands::undo(&mut state, 1, false)
-                    .map_err(|e| TestCaseError::fail(format!("undo to {k}: {e}")))?;
-                after_undo[k] = snapshot(root, &state);
-            }
-            for (k, want) in after_undo.iter().enumerate().skip(1) {
-                commands::redo(&mut state, 1, false)
-                    .map_err(|e| TestCaseError::fail(format!("redo to {k}: {e}")))?;
-                prop_assert_eq!(&snapshot(root, &state), want, "redo to {} entries", k);
-            }
-            prop_assert_eq!(&snapshot(root, &state), &end);
-            for k in (0..entries).rev() {
-                commands::undo(&mut state, 1, false)
-                    .map_err(|e| TestCaseError::fail(format!("second undo to {k}: {e}")))?;
-                prop_assert_eq!(
-                    &snapshot(root, &state),
-                    &after_undo[k],
-                    "second undo to {} entries",
-                    k
-                );
-            }
+        /// Random sequences with `rm` and `rmdir` (see [`check_round_trip`]).
+        #[test]
+        fn random_sequences_with_removals_round_trip(
+            lines in prop::collection::vec(command_line(Mix::Removals), 1..12)
+        ) {
+            check_round_trip(&lines)?;
         }
     }
 }

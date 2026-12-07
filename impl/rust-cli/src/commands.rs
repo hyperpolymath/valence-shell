@@ -1374,10 +1374,12 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
     match op.op_type {
         // A file that cannot be read is recorded as such, never as empty:
         // redo must refuse it, not recreate the file without its content.
+        // The open never blocks: a path replaced by a FIFO is recorded as not
+        // captured, and the undo goes on.
         OperationType::CreateFile => {
             // Undo deletes this file, so its mode goes with its content.
             let capture = || -> std::io::Result<RedoData> {
-                let file = crate::fs_pure::open_pure(&path)?;
+                let file = crate::fs_pure::open_pure_regular(&path)?;
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
@@ -1393,7 +1395,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
             Some(capture().unwrap_or_else(|e| RedoData::NotCaptured(e.to_string())))
         }
         OperationType::FileTruncated | OperationType::WriteFile => {
-            let capture = || read(crate::fs_pure::open_pure(&path)?, 0);
+            let capture = || read(crate::fs_pure::open_pure_regular(&path)?, 0);
             Some(capture().unwrap_or_else(|e| RedoData::NotCaptured(e.to_string())))
         }
         OperationType::FileAppended => {
@@ -1401,7 +1403,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
             let original_size =
                 u64::from_le_bytes(op.undo_data.as_ref()?.get(..8)?.try_into().ok()?);
             let capture = || -> std::io::Result<RedoData> {
-                let mut file = crate::fs_pure::open_pure(&path)?;
+                let mut file = crate::fs_pure::open_pure_regular(&path)?;
                 file.seek(SeekFrom::Start(original_size))?;
                 Ok(match read(file, original_size)? {
                     RedoData::Content(appended) => RedoData::Appended(appended),
@@ -3539,30 +3541,30 @@ mod tests {
         );
     }
 
-    /// The limit holds when the size reported before the read is too small:
-    /// `/dev/zero` reports no size and never ends, which is the worst case of
-    /// a file that another process grows between the size check and the read.
+    /// Undo keeps only regular files for redo. A device that reports no size
+    /// and never ends (here `/dev/zero`, through a link) is refused without
+    /// being read; the bound on the read itself is tested on an endless
+    /// stream in `test_read_within_limit`.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_capture_redo_data_limit_holds_when_the_size_is_wrong() {
+    fn test_capture_redo_data_refuses_what_is_not_a_regular_file() {
         let temp = tempfile::TempDir::new().unwrap();
-        let mut state = ShellState::new(temp.path().to_str().unwrap()).unwrap();
-        state.set_variable(REDO_CAPTURE_LIMIT_VAR, "64");
+        let state = ShellState::new(temp.path().to_str().unwrap()).unwrap();
         std::os::unix::fs::symlink("/dev/zero", temp.path().join("f")).unwrap();
 
-        let created = Operation::new(OperationType::CreateFile, "f".to_string(), None);
-        let appended = Operation::new(OperationType::FileAppended, "f".to_string(), None)
-            .with_undo_data(8u64.to_le_bytes().to_vec());
-        for op in [created, appended] {
-            assert_eq!(
-                capture_redo_data(&state, &op),
-                Some(RedoData::OverLimit {
-                    size: 65,
-                    limit: 64
-                }),
-                "{}",
-                op.op_type
-            );
+        let ops = [
+            Operation::new(OperationType::CreateFile, "f".to_string(), None),
+            Operation::new(OperationType::FileTruncated, "f".to_string(), None),
+            Operation::new(OperationType::FileAppended, "f".to_string(), None)
+                .with_undo_data(8u64.to_le_bytes().to_vec()),
+        ];
+        for op in ops {
+            match capture_redo_data(&state, &op) {
+                Some(RedoData::NotCaptured(reason)) => {
+                    assert!(reason.contains("not a regular file"), "{reason}")
+                }
+                other => panic!("{}: {other:?}", op.op_type),
+            }
         }
     }
 

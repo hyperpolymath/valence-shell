@@ -162,11 +162,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `redo` now restores what an operation produced (the mode of a `chmod`, the
   owner of a `chown`, the bytes a `>`/`>>` redirection wrote, a variable's
   value). `undo` reads that state just before reversing it and keeps it in
-  memory with the redo entry. File content over `VSH_REDO_CAPTURE_LIMIT` bytes
+  memory with the redo entry. Operations that read another path re-read it:
+  redo of `cp` copies the source as it is at the time of the redo, and redo
+  of `mv` moves whatever is at the source then. File content over `VSH_REDO_CAPTURE_LIMIT` bytes
   (shell or environment variable; default 10 MiB; `0` = no limit) is not kept,
   and redo of that entry says so. The limit is enforced while reading, so a
   file that grows during the undo cannot take more memory than the limit.
-- A `redo` that fails records nothing and stays on the redo stack. It also
+- A `redo` that fails records nothing and stays on the redo stack. This holds
+  per entry: `redo N` that fails on a later entry keeps the earlier entries
+  redone and recorded, and stops with the failed entry on the stack. It also
   leaves the filesystem as it found it, including when a file write fails
   part-way: the partial file is removed, the overwritten bytes are put back,
   or the partial append is cut off. The one exception is when that clean-up
