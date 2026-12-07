@@ -60,3 +60,83 @@ fn history_from_before_the_root_relative_format_is_not_applied() {
     assert!(root_path.join("keep").exists(), "legacy record was applied");
     assert!(root_path.join(".vsh_state.json.legacy").exists());
 }
+
+/// A background job goes on writing through the file its redirection
+/// opened after the shell has moved on. Undoing that redirection while the
+/// job runs put the old bytes back, and the job then wrote over them: the
+/// undo reported success and did not hold. The undo is refused until the
+/// job has ended, and then it works.
+#[test]
+fn undo_waits_for_the_background_job_that_writes_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = fs::canonicalize(root.path()).unwrap();
+    let f = root_path.join("f");
+    fs::write(&f, "OLD").unwrap();
+
+    // `&` ends a line in this shell, so the steps are on lines of their own.
+    let out = shell(
+        &root_path,
+        "sh -c 'sleep 2; echo late' > f &\nundo; echo first=$?\nsleep 5\nundo; echo second=$?",
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("first=1"), "{stdout}\n{stderr}");
+    assert!(stderr.contains("still running"), "{stderr}");
+    assert!(stdout.contains("second=0"), "{stdout}\n{stderr}");
+    assert_eq!(fs::read(&f).unwrap(), b"OLD");
+}
+
+/// A rollback reverses the redirection the same way, and waits the same way.
+#[test]
+fn rollback_waits_for_the_background_job_that_writes_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = fs::canonicalize(root.path()).unwrap();
+    let f = root_path.join("f");
+    fs::write(&f, "OLD").unwrap();
+
+    let out = shell(
+        &root_path,
+        "begin t\nsh -c 'sleep 2; echo late' > f &\nrollback; echo first=$?\nsleep 5\nrollback; echo second=$?",
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("first=1"), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("rollback: job [1] is still running"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("second=0"), "{stdout}\n{stderr}");
+    assert_eq!(fs::read(&f).unwrap(), b"OLD");
+}
+
+/// `restore` undoes back to a checkpoint, and refuses before it lists
+/// anything.
+#[test]
+fn restore_waits_for_the_background_job_that_writes_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = fs::canonicalize(root.path()).unwrap();
+    let f = root_path.join("f");
+    fs::write(&f, "OLD").unwrap();
+
+    let out = shell(
+        &root_path,
+        "checkpoint c\nsh -c 'sleep 2; echo late' > f &\nrestore c; echo first=$?\nsleep 5\nrestore c; echo second=$?",
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("first=1"), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("restore: job [1] is still running"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stdout.matches("Restoring to").count(),
+        1,
+        "the refused restore listed operations:\n{stdout}"
+    );
+    assert!(stdout.contains("second=0"), "{stdout}\n{stderr}");
+    assert_eq!(fs::read(&f).unwrap(), b"OLD");
+}

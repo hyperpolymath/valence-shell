@@ -53,6 +53,11 @@ pub struct Job {
     reaped: Vec<i32>,
     /// True once the reaper has returned this job as finished
     reported: bool,
+    /// The operations recorded for this job's redirections. While the job
+    /// runs it can write through the files they opened, so an undo of one
+    /// of them would not hold. They are held until the job leaves the
+    /// table, which it does once its processes have all been collected.
+    held: Vec<uuid::Uuid>,
 }
 
 /// A job that has ended, with the process substitutions it still held.
@@ -107,6 +112,7 @@ impl JobTable {
             pids,
             reaped: Vec::new(),
             reported: false,
+            held: Vec::new(),
         };
 
         self.jobs.push(job);
@@ -226,6 +232,21 @@ impl JobTable {
     /// job end (`fg` waits for it itself).
     pub fn take_process_subs(&mut self, id: usize) -> Vec<ProcessSubstitution> {
         self.process_subs.remove(&id).unwrap_or_default()
+    }
+
+    /// Hold `operations`, the records of job `id`'s redirections, until the
+    /// job leaves the table. See [`JobTable::holder_of`].
+    pub fn hold_operations(&mut self, id: usize, operations: Vec<uuid::Uuid>) {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.held.extend(operations);
+        }
+    }
+
+    /// The job that holds `operation`, if one does. A job holds the records
+    /// of its redirections for as long as it is in the table: a job that is
+    /// running, stopped, or killed but not yet collected can still write.
+    pub fn holder_of(&self, operation: uuid::Uuid) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.held.contains(&operation))
     }
 
     /// Release the substitutions of a job that has ended. Each one is checked
@@ -542,6 +563,25 @@ mod tests {
 
         table.remove_job(id);
         assert_eq!(table.jobs.len(), 0);
+    }
+
+    /// A job holds the records given to it, and only those, until it
+    /// leaves the table. A stopped job still holds them: it can resume.
+    #[test]
+    fn a_job_holds_its_operations_until_it_leaves_the_table() {
+        let mut table = JobTable::new();
+        let id = table.add_job(1234, "sleep 10".to_string(), vec![1234]);
+        let held = uuid::Uuid::from_u128(1);
+        let other = uuid::Uuid::from_u128(2);
+        table.hold_operations(id, vec![held]);
+
+        assert_eq!(table.holder_of(held).map(|job| job.id), Some(id));
+        assert!(table.holder_of(other).is_none());
+        table.update_job_state(1234, JobState::Stopped);
+        assert_eq!(table.holder_of(held).map(|job| job.id), Some(id));
+
+        table.remove_job(id);
+        assert!(table.holder_of(held).is_none());
     }
 
     #[test]

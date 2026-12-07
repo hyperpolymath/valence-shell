@@ -457,12 +457,26 @@ impl RedirectSetup {
         state: &mut ShellState,
         body: impl FnOnce(&Self, &mut ShellState) -> Result<T>,
     ) -> Result<T> {
+        Self::run_recorded(redirects, state, body).map(|(value, _)| value)
+    }
+
+    /// As [`Self::run`], and also return the ids of the operations
+    /// recorded for the set-up. A background job is given them to hold
+    /// (see [`crate::job::JobTable::hold_operations`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub fn run_recorded<T>(
+        redirects: &[Redirection],
+        state: &mut ShellState,
+        body: impl FnOnce(&Self, &mut ShellState) -> Result<T>,
+    ) -> Result<(T, Vec<uuid::Uuid>)> {
         let setup = Self::setup(redirects, state)?;
         let outcome = body(&setup, state);
         let recorded = setup.record_for_undo(state);
         let value = outcome?;
-        recorded?;
-        Ok(value)
+        Ok((value, recorded?))
     }
 
     /// A second handle on the file opened for the redirection at `index`
@@ -720,10 +734,12 @@ impl RedirectSetup {
         Ok(())
     }
 
-    /// Record all modifications as undoable operations
-    pub fn record_for_undo(self, state: &mut ShellState) -> Result<()> {
+    /// Record all modifications as undoable operations, and return the ids
+    /// of the operations recorded.
+    pub fn record_for_undo(self, state: &mut ShellState) -> Result<Vec<uuid::Uuid>> {
         use crate::state::{Operation, OperationType};
 
+        let mut recorded = Vec::new();
         // Clone modifications to avoid moving out of Drop type
         for modification in self.modifications.clone() {
             let (op_type, path, undo_data) = match modification {
@@ -770,10 +786,11 @@ impl RedirectSetup {
             // `path` is relative to the session root already (see
             // `rooted_path`), so it must not be read against the working
             // directory a second time.
+            recorded.push(op.id);
             state.record_rooted_operation(op);
         }
 
-        Ok(())
+        Ok(recorded)
     }
 }
 

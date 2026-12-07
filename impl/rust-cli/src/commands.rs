@@ -999,6 +999,39 @@ fn parse_chown_spec(spec: &str, current_uid: u32, current_gid: u32) -> Result<(u
     Ok((uid, gid))
 }
 
+/// Refuse to reverse `ops` if a background job holds one of them.
+///
+/// A background job writes through the files its redirections opened for
+/// as long as it runs. Undoing one of those redirections while it ran put
+/// the old content back, and the job then wrote over it: the undo reported
+/// success and did not hold. Such a job holds the records until it has
+/// ended (see [`crate::job::JobTable::holder_of`]), and nothing is reversed
+/// until then.
+///
+/// `command` names the command for the message; `nothing` says what was
+/// not done.
+fn refuse_held_operations(
+    state: &mut ShellState,
+    ops: &[Operation],
+    command: &str,
+    nothing: &str,
+) -> Result<()> {
+    // A job whose processes have all ended is collected now, and holds
+    // nothing after that.
+    state.reap_jobs();
+    for op in ops {
+        if let Some(job) = state.jobs.holder_of(op.id) {
+            anyhow::bail!(
+                "{command}: job [{}] is still running and can write to {} again; \
+                 {nothing}. Wait for the job to end, then try again",
+                job.id,
+                op.path
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Undo the last N operations.
 ///
 /// Reverses operations in reverse order, executing their inverse operations.
@@ -1032,6 +1065,7 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         println!("{}", "Nothing to undo".bright_yellow());
         return Ok(());
     }
+    refuse_held_operations(state, &ops_to_undo, "undo", "nothing was undone")?;
 
     for op in &ops_to_undo {
         // Check if operation is reversible
@@ -1590,6 +1624,7 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
         println!("{}", "Nothing to rollback".bright_yellow());
         return Ok(());
     }
+    refuse_held_operations(state, &ops, "rollback", "nothing was rolled back")?;
 
     // Collect rollback failures
     let mut failed_rollbacks: Vec<(String, String)> = Vec::new();
@@ -2594,6 +2629,13 @@ pub fn restore(state: &mut ShellState, name: &str) -> Result<()> {
     }
 
     let ops_to_undo = current_idx - target_idx;
+    // `undo` refuses too, but after the list below has been printed.
+    let held: Vec<Operation> = state
+        .last_n_undoable(ops_to_undo)
+        .into_iter()
+        .cloned()
+        .collect();
+    refuse_held_operations(state, &held, "restore", "nothing was undone")?;
     println!(
         "Restoring to '{}' (state_{}) — undoing {} operations:",
         name.bright_cyan().bold(),

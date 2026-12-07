@@ -576,9 +576,15 @@ pub fn execute_external_background(
     // Set the redirections up, start the job, and record what the set-up
     // changed. A background job's redirection was never recorded, so a
     // file it emptied could not be restored by undo.
-    RedirectSetup::run(redirects, state, |redirect_setup, state| {
-        start_background(program, args, redirects, redirect_setup, state)
-    })
+    let (job, recorded) =
+        RedirectSetup::run_recorded(redirects, state, |redirect_setup, state| {
+            start_background(program, args, redirects, redirect_setup, state)
+        })?;
+    // The job goes on writing through the files its redirections opened.
+    // An undo of one of them while it runs would be written over, so the
+    // job holds those records until it has ended.
+    state.jobs.hold_operations(job, recorded);
+    Ok(job)
 }
 
 /// Start `program` as a background job, with its redirections already set
@@ -729,10 +735,15 @@ mod tests {
 
     /// A background command's redirection is recorded too. It never was,
     /// so the file it emptied could not be restored.
+    ///
+    /// The undo is made once the job has ended. While it runs, the job
+    /// holds the record and the undo is refused, because the job could
+    /// still write over what the undo put back.
     #[cfg(unix)]
     #[test]
     fn test_a_background_command_leaves_its_redirect_undoable() {
         use std::fs;
+        use std::time::{Duration, Instant};
 
         let temp = tempfile::TempDir::new().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
@@ -742,7 +753,13 @@ mod tests {
             file: "out".to_string(),
         }];
 
-        execute_external_background("true", &[], &redirects, &mut state).unwrap();
+        let job = execute_external_background("true", &[], &redirects, &mut state).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.jobs.jobs().iter().any(|j| j.id == job) {
+            assert!(Instant::now() < deadline, "the background job did not end");
+            std::thread::sleep(Duration::from_millis(10));
+            state.reap_jobs();
+        }
 
         crate::commands::undo(&mut state, 1, false).unwrap();
         assert_eq!(fs::read(root.join("out")).unwrap(), b"ORIGINAL");
