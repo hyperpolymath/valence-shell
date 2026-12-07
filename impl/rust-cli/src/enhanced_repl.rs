@@ -241,7 +241,8 @@ impl Prompt for VshPrompt {
 
 /// Run enhanced REPL
 pub fn run(state: &mut ShellState) -> Result<()> {
-    // Job notices have a reader here: they print before each prompt.
+    // A person is typing: job notices print before each prompt, and an
+    // `exit` with too many operands reports the error and stays open.
     state.interactive = true;
 
     // Set up history file
