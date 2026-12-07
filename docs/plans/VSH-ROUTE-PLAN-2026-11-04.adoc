@@ -275,11 +275,17 @@ repaired by hand.
 record is written first once the change-set engine exists* (the
 recommendation: section 14.5, second option now, E 7 / D 8, and first option
 with Phase E, E 9 / D 9).
-|Every command that changes something returns an error when its record cannot
-be written. The message says that the change was made and is not recorded. The
-saved state can still be one operation behind after a crash between a change
-and its record; the write-ahead record of Phase E closes that. Done on the
-journal branch (section 14.4d).
+|Every command that changes a file returns an error when its record cannot be
+written. The message says that the change was made and is not recorded. Two
+changes that touch no file stay a warning, so that a shell on a root it cannot
+write to still works: assigning a variable, and the directory that `cd -`
+returns to (section 14.4d). After a crash the saved state misses the change
+whose record was not yet written, and, if records could not be saved for a
+while, every change made since the last record that was saved: the shell lets
+further changes go ahead while its state is unsaved, and only `rollback`
+saves it first and refuses if it cannot (review of 2026-12-07). The
+write-ahead record of Phase E closes both: with it, a change whose record
+cannot be written is not made. Done on the journal branch (section 14.4d).
 
 |*OD-50* |*The behaviour changes of the containment and baseline branches are
 confirmed.* The owner went through them by selector, in six groups: the
@@ -291,6 +297,72 @@ edge of 64-bit integers wraps, as in bash; this plan said "checked", meaning an
 error, and step B4 is read accordingly. With the item on the wording of the
 `proofs` command the owner noted that the Zig work is in development in the
 `atoma` repository (section 14.8).
+|===
+
+A fourth set, given by selector from 2026-11-18 to 2026-12-07, while the three
+pull requests were reviewed and `main` was repaired:
+
+[cols="1,4,5",options="header"]
+|===
+|# |Ruling |Effect
+
+|*OD-51* |*The four changes of the sixth review round of the containment
+branch are confirmed* (2026-11-18).
+|On valence-shell#232: a failed scrub of the history archive writes the
+original back; a state file without a format version is set aside as
+`.vsh_state.json.legacy` and the session starts empty, with a warning; an
+append after a truncation of the same file in one command starts at 0; `PWD`
+is set to the session root when the process enters it.
+
+|*OD-52* |*The list of known failures of the conformance battery only
+shrinks* (2026-11-18).
+|`impl/rust-cli/tests/conformance/known_failing.txt`: a case leaves it when it
+passes, and no case is added to make a build pass. A wrong expectation is
+corrected, with the reason, not listed.
+
+|*OD-53* |*Stand down until the owner says otherwise*, with the landing order
+#233, then #232, then #230 (2026-11-18).
+|Superseded by OD-54 and OD-59.
+
+|*OD-54* |*Work resumes on all three pull requests*, #229, #230 and #232
+(2026-12-02).
+|Each is driven to a state that can merge, in the order of OD-59.
+
+|*OD-55* |*The Rust workflows install their toolchain with plain `rustup`, and
+gain one gate job* (2026-12-02).
+|The repository's allowed-actions list refuses `dtolnay/rust-toolchain` and
+`Swatinem/rust-cache`, so five Rust workflows ended in `startup_failure` on
+every branch and CI built no Rust code. `rustup` run steps and `actions/cache` replace them, and
+a `CI gate` job fails unless every job it needs succeeded (valence-shell#255).
+
+|*OD-56* |*#232 lands by squash merge* (2026-12-02).
+|One of its commits (`2a959dc`) is not signed. A squash merge puts one signed
+commit on `main`.
+
+|*OD-57* |*Hole q is closed by moving the shell's state out of the session
+tree* (C3), in its own pull request (2026-12-07).
+|Hole q: with `.vsh_state.json` or `.vsh-audit.log` a symbolic link to a file
+outside the root, the shell's saves write over that file. It stays pinned open
+in the hole tests (`KNOWN_OPEN`) until C3 lands.
+
+|*OD-58* |*Behaviour changes 18 and 19 of #232 are confirmed* (2026-12-07).
+|`undo`, `rollback` and `restore` refuse, and reverse nothing, while a
+background job holds a record they would reverse. `obliterate` of a directory
+stops when one of its symbolic links was replaced between reading the
+directory and removing the link, and leaves the replacement in place.
+
+|*OD-59* |*Landing order: #255, then #232 by squash merge, then #230*
+(2026-12-07).
+|#255 makes the Rust workflows run, so CI builds and tests #232 before it
+lands. Replaces the order in OD-53. OD-41 still applies: #230 stays
+unmergeable until C3 lands.
+
+|*OD-60* |*`CI gate` becomes a required check, and the Rust CLI workflow runs
+on every pull request* (2026-12-07).
+|A required check that a path filter skips would keep a pull request waiting
+for ever, so the `pull_request` trigger has no path filter; the `push`
+trigger keeps its filter. Once #255 has landed, the owner adds `CI gate` to
+the Branch-Floor ruleset.
 |===
 
 '''''
@@ -1175,7 +1247,7 @@ v2.2. No postulates and no escape pragmas.
 
 |`JournalFraming` |A record is a fixed-width length, the payload, then a fixed-width checksum. A record cut short at any point is rejected (`step-torn`). Whatever the decoder accepts is byte for byte a run of well-formed records at the front of the input (`decode-sound`), and re-encoding it gives a clean journal for any input (`decode-normal`). None of this needs any property of the checksum
 |`JournalReplay` |Events other than a snapshot or a trim at the history cap never remove or reorder history (`run-ids`). After a rollback no operation of that transaction is live (`rollback-no-live`)
-|`JournalModel` |A file is durable bytes plus pending bytes. If a crash keeps the durable bytes and a prefix of the pending ones, loading yields the synced events followed by a prefix of the unsynced events (`crash-recovery`). One pending write is all-or-nothing (`write-atomic`). Compaction by all-or-nothing replacement does not change the recovered state (`compaction-safe`)
+|`JournalModel` |A file is durable bytes plus pending bytes. If a crash keeps the durable bytes and a prefix of the pending ones, loading yields the synced events followed by a prefix of the unsynced events (`crash-recovery`). One pending write is all-or-nothing (`write-atomic`). Compaction by all-or-nothing replacement does not change the recovered state (`compaction-safe`), when every event of the old journal is synced and the snapshot is the replay of those events. All-or-nothing replacement alone is not enough: if an event is still pending, a crash leaves either the state before it or a snapshot that holds it
 |`JournalWitnesses` |One instance of every module parameter, including an event serialisation with a proved round trip, and worked cases closed by `refl`
 |===
 
@@ -1332,9 +1404,12 @@ is lost unless the shell stops before then.
 
 Two things stay a warning, because they change no file and a shell on a root
 it cannot write to must still work: assigning a variable, and the directory
-that `cd -` returns to. The saved state can still be one operation behind the
-disk after a crash between a change and its record; the write-ahead record of
-Phase E closes that. `cargo test`: 902 passed, 0 failed, 16 ignored, with
+that `cd -` returns to. After a crash the saved state can miss the change whose
+record was not yet written, and, if records could not be saved for a while,
+every change made since the last record that was saved. (Corrected 2026-12-07:
+this said "one operation behind", which holds only while no second record
+fails; see the OD-49 row.) The write-ahead record of Phase E closes both.
+`cargo test`: 902 passed, 0 failed, 16 ignored, with
 `OLDPWD` and `PWD` set and unset. Five single changes, each making one of the
 five functions swallow the failure again, each fail a test.
 
@@ -1459,7 +1534,11 @@ The stop rules of section 9 stand. Added:
   repository settings are not readable from the working session.
 * Holes a, b, d, e, i, l and n on the 2026-11-17 build.
 * That a state file written before the journal work loads under the journal
-  branch's code (no fixture test yet; it is part of C2).
+  branch's code. *Checked since* (C2, section 14.4a):
+  `test_legacy_state_file_is_converted_and_kept` in
+  `impl/rust-cli/src/state.rs` loads a `.vsh_state.json` written as `main`
+  wrote it, and `test_legacy_state_with_ids_the_shell_made_is_converted`
+  loads the same file with ids made as the shell makes them.
 * The stress suite on CI, on macOS, or under a release build.
 * Anything about the Rust code following the journal model.
 * The E / D ratings.

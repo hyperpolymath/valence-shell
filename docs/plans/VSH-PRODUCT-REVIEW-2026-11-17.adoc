@@ -41,10 +41,13 @@ leaves a stable product.
   creates a directory named `-p`; `exit 7` exits with 0; a nested `for` loop
   gives the wrong answer. Several of these report success. All of them are on
   `main` and predate this month's branches (Measured, section 2).
-. *The tests did not see it, and neither does the plan.* No test file on `main`
-  runs the built program; they call its functions. The plan's definition of done
-  (gates G1 to G11) has no gate for use as a shell, so "v1.0-honest" could ship
-  with every one of these failures (Measured, sections 2.6 and 8.1).
+. *The tests did not see it, and neither does the plan.* The Rust tests on
+  `main` call the shell's functions; none of them runs the built program. One
+  shell script does run it, but only on the built-in file commands, undo and
+  redo; it never checks the program's exit status, and no CI job runs it. The plan's
+  definition of done (gates G1 to G11) has no gate for use as a shell, so
+  "v1.0-honest" could ship with every one of these failures (Measured, sections
+  2.6 and 8.1; corrected 2026-12-07, see section 2.6).
 . *What is distinctive does work.* The history with proof references, the dry
   run, checkpoints, transactions, undo and redo all behave as described in an
   interactive session, and the two open pull requests add a crash-safe journal
@@ -100,7 +103,7 @@ Limits of the method:
 
 [cols="3,2,2,2,2,2",options="header"]
 |===
-|Shell |Same as bash |POSIX part (91) |bash-only part (21) |Different output |Exit status only
+|Shell |Same as bash |Lines dash matches (91) |Lines dash does not match (21) |Different output |Exit status only
 
 |dash |91 |91 |0 |21 |0
 |brush 0.4.0 |111 |90 |21 |1 |0
@@ -109,8 +112,17 @@ Limits of the method:
 |vsh, containment branch |56 |52 |4 |55 |1
 |===
 
-The "POSIX part" is the 91 lines that dash gets right; the other 21 use syntax
-only bash has. The one line the containment branch loses is `cd /tmp && pwd`,
+The middle columns split the battery by dash's result: the 91 lines on which
+dash gives the same result as bash, and the 21 on which it does not. Nineteen
+of those 21 use syntax, builtins or variables that dash 0.5.12 lacks (`[[`,
+`(( ))`, arrays, here strings, brace expansion, `$'...'`, `function`, `pushd`,
+`PIPESTATUS` and the like). The other two use only what both shells have and
+differ in how it behaves: dash's `echo` expands `\t` in `echo "a\tb" 'a\tb'`,
+and in `shift 2>/dev/null; echo ok` dash treats shifting past the last argument
+as a fatal error and exits with status 2 before `echo` runs. (Corrected
+2026-12-07: this said that all 21 use syntax only bash has, and the columns
+were named "POSIX part" and "bash-only part".) The one line the containment
+branch loses is `cd /tmp && pwd`,
 which it refuses on purpose (`cd` stays inside the session root). The one line
 brush "fails" is an alias used in a non-interactive shell, where bash itself
 does not expand it.
@@ -280,12 +292,25 @@ Measured, journal branch unless stated.
 * 140 crates in the dependency tree, 25 of them direct. Release binary 3.7 MB
   (brush: 14.4 MB).
 * 880 tests pass on the journal branch, 869 on the containment branch. On
-  `main` and the journal branch *no test file runs the built program*: all 22
-  call library functions. The tests named for wildcards call `expand_glob`
-  directly; the tests for `[` call `parse_test_expr` with the `]` still in
-  place. That is how R2 and R3 pass their tests and fail in use. The containment
-  branch adds the first tests that run the program (the fifteen hole
-  regressions).
+  `main` and the journal branch *no Rust test runs the built program*: every
+  Rust test file calls library functions. The tests named for wildcards call
+  `expand_glob` directly; the tests for `[` call `parse_test_expr` with the `]`
+  still in place. That is how R2 and R3 pass their tests and fail in use. The
+  containment branch adds the first Rust tests that run the program (the
+  fifteen hole regressions).
++
+(Corrected 2026-12-07. This said that no test file ran the built program. One
+shell script does, on `main` too: `tests/integration_test.sh` builds the
+release binary and runs `mkdir`, `touch`, `rm`, `rmdir`, `undo` and `redo`
+through it, and reports 13 of 13 tests passed against 63c14a0 (re-run
+2026-12-07). It runs each command with `|| true`, so the program's exit status
+is never checked; it checks the files left afterwards, and the error text in
+its three refusal cases. One of the 13 passes without its check holding: a
+`redo` run as its own command restores nothing ("Nothing to redo", status 0,
+because the redo stack is not saved between runs; the same on the journal
+branch), and the script counts that as a skipped test and reports it passed.
+Only `just test-integration` runs the script; no CI workflow does. It never
+reaches the command language, so it could not have seen R2 or R3.)
 * No release tags. No packages.
 * Other implementation directories that are not part of the running shell:
   `impl/elixir` (6,417 lines; build broken), `impl/zig` and `ffi` (8,877 lines;
@@ -647,7 +672,7 @@ names the stage of section 8 where the aspect becomes dependable.
 |Deletion with evidence |1 |2 |Overwrite only, mislabelled; #232 refuses symbolic and hard links |S5, and 3 at most for single files
 |Proofs about the model |4 |4 |Agda source checks; Lean and Coq recheck, with the gaps listed in the ledger |Reached
 |Link from the proofs to the code |1 |1 |`tested-only` in the ledger; no contracts on the Rust |Phase E
-|Tests of the product |0 |1 |No test runs the program on `main`; fifteen do on #232 |S0
+|Tests of the product |1 |1 |On `main` no Rust test runs the program; one shell script does, on the file commands only, without checking exit status, and outside CI. Fifteen Rust tests do on #232. (Corrected 2026-12-07: rated 0 before; section 2.6) |S0
 |Modularity and extension |0 |0 |No library interface, start-up file, plug-ins or hooks |S1 and S2
 |Speed |2 |3 |R14; the journal is about thirteen times faster on built-in operations |S0
 |Truth of its own claims |2 |2 |Status pages are honest; feature lists and three in-product texts overstate |S0
@@ -812,7 +837,7 @@ Each stage ends in a tagged release with a generated report of what passed.
 |*S3* Undo for any command |`vsh run -- command`, and the plug-in wrapping command lines in enabled trees: the command runs against an overlay; its changes are applied with the old versions kept; one change set is journalled; `undo` restores exactly |The same people, now for editors, git, builds |On a corpus of twenty real tools: tree hash before equals tree hash after undo, or a clear refusal. A crash while applying recovers to before or after |If capture cannot run for an ordinary user on two mainstream distributions, or exactness fails without a refusal: keep S2 and say so |2 to 3 WP
 |*S4* For agents |A tool server offering run, show changes, apply, undo, checkpoint and the record, with the tree confined |People running AI coding agents |Escape tests pass. On a task corpus, rollback restores the tree exactly. The record lists every command with its changes |If agent vendors close the gap themselves, offer the library instead |1 to 2 WP
 |*S5* Accountability |A sealed record kept outside the tree, evidence that can be exported and checked by a separate tool, and deletion methods chosen by storage type and named correctly |Operations and compliance work |Edits, deletions, truncation and reordering of the record are detected. The verifier is a second implementation |None set yet |1 to 2 WP
-|*S6* A shell of its own |An interactive shell with the engine built in |People who want one program |Decided on evidence from S2 to S4 about what users lack. Battery at dash's level on the POSIX part, then a public corpus |If S2 to S4 users lack nothing a plug-in cannot give, do not build it |Route C or A
+|*S6* A shell of its own |An interactive shell with the engine built in |People who want one program |Decided on evidence from S2 to S4 about what users lack. Battery at dash's level on the lines dash matches, then a public corpus |If S2 to S4 users lack nothing a plug-in cannot give, do not build it |Route C or A
 |===
 
 The assurance work runs beside the stages: the journal model is done; the
@@ -890,8 +915,16 @@ there before and what is there after (kind, metadata, content hash). The
 inverse swaps before and after. A change set may be applied only when every
 path it names is in its "before" state.
 
-A change set's *footprint* is the paths it names together with their parent
-directories, because creating or removing `a/b` also changes what `a` holds.
+A change set's *footprint* is what it reads and what it writes. It writes the
+paths whose state it alters, and reads the paths whose state it needs but does
+not alter. Creating or removing `a/b` writes `a/b` and reads `a`, which must be
+a directory; removing a directory also reads the paths directly under it, which
+must all be absent. A directory's entries are the paths under it, so adding
+`a/b` writes `a/b`, not `a`. The modification time of `a` does change, but it
+is not compared: if it were, any two changes in one directory would conflict.
+(Corrected 2026-12-07: this defined the footprint as the paths named together
+with their parent directories. Changes to two entries of one directory then
+overlapped, while the rule for commuting below treated them as independent.)
 
 * *One theorem instead of eleven:* applying the inverse after the change set
   returns the tree, given that precondition. `mkdir` and `rmdir`, write and
@@ -902,13 +935,17 @@ directories, because creating or removing `a/b` also changes what `a` holds.
 * *Paths outside the footprint are untouched* (the frame rule of separation
   logic), so changes that other programs make outside it do not invalidate an
   undo.
-* *Two change sets whose footprints do not overlap commute* (as in the patch
-  theories of Darcs and Pijul), so an earlier operation can be undone without
-  undoing the later ones. Different paths are not enough for this: creating
-  `a/b` depends on creating `a`. Two changes are independent only when neither
-  path is the other or an ancestor of it. Dependent changes are undone
-  together, newest first, or the undo is refused. No shell or snapshot tool
-  offers selective undo.
+* *Two change sets commute when neither writes a path that the other reads or
+  writes* (Bernstein's conditions; the patch theories of Darcs and Pijul rest
+  on the same idea), so an earlier operation can be undone without undoing the
+  later ones. Changes to two entries of one directory commute: `touch a/x` and
+  `touch a/y` each read `a` and write a different path, so either can be
+  undone first. `mkdir a` and `touch a/x` do not: the second reads `a`, which
+  the first writes, and undoing `mkdir a` alone would have to remove a
+  directory that is no longer empty. Changes that do not commute are undone together, newest
+  first, or the undo is refused. Read this way, the history is a trace in
+  Mazurkiewicz's sense, and a change can be undone alone when it can be moved
+  past every later change. No shell or snapshot tool offers selective undo.
 * The built-in commands and the captured effects of any program become the same
   thing, which is what makes stage S3 an extension and not a second engine.
 
@@ -1237,3 +1274,35 @@ while IFS= read -r line; do
 done < "$LIST"
 run_one redir "$(printf 'cat <<EOF2\nheredoc $((1+1))\nEOF2')"
 ----
+
+=== Limits of this runner
+
+The script is kept as it ran, because it is the record of how the tables above
+were measured. It has four limits (added 2026-12-07, from review):
+
+* Output is captured with `$(...)`, which drops trailing newlines, so a shell
+  that leaves out a final newline still matches.
+* The output and the exit status of the shell under test come from two
+  separate runs, in two directories (`d2` and `d3`). A line whose result
+  depends on more than its input could give a verdict that describes neither
+  run.
+* A shell named without a slash is taken as a file in the current directory,
+  not looked up on `PATH`.
+* Bash and the shell under test run in different temporary directories, so a
+  line that prints the directory it runs in cannot match. The lines of this
+  battery that print a directory change to `/tmp` first (`cd` or `pushd`).
+
+To see whether these limits changed a verdict, the battery was run again on
+2026-12-07 against `main` as measured (63c14a0), with this script and with a
+version that compares output files byte for byte, takes output and status
+from one run, looks a bare name up on `PATH`, and replaces each run's
+directory with the same placeholder in both outputs. Both gave the same
+verdict on every one of the 112 lines, and both matched the `main` column of
+Appendix A line for line (57 the same, 54 different output, 1 exit status
+only). The other columns were not rechecked.
+
+The battery that replaced this runner, `impl/rust-cli/tests/conformance_battery.rs`
+(gate G0), has none of these limits. It starts the built program by its path,
+takes output and status from one run, compares the output text exactly apart
+from colour codes and receipt lines, and compares with expectations recorded from
+bash, not with a second run.
