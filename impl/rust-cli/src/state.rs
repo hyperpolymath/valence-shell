@@ -904,27 +904,15 @@ impl ShellState {
         self.write_archive(original)
     }
 
-    /// Replace the history archive with `text`, durably and atomically.
+    /// Replace the history archive with `text`, durably and atomically. The
+    /// new text goes to a file created afresh beside the archive (see
+    /// [`replace_durably`]). It used to go to `<archive>.scrub`, opened even
+    /// when that name was a symbolic link, which wrote through the link.
     fn write_archive(&self, text: &str) -> Result<()> {
-        use std::io::Write;
-
         let Some(archive_path) = self.history_archive_path.as_ref() else {
             return Ok(());
         };
-        let mut temporary = archive_path.clone().into_os_string();
-        temporary.push(".scrub");
-        let temporary = PathBuf::from(temporary);
-        let written = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, archive_path)?;
-            if let Some(parent) = archive_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        written.with_context(|| {
+        replace_durably(archive_path, text.as_bytes()).with_context(|| {
             format!(
                 "Failed to rewrite history archive {}",
                 archive_path.display()
@@ -1063,15 +1051,32 @@ impl ShellState {
         self.redo_stack.pop_front()
     }
 
-    /// Save state to file
-    /// Save the history now, and report a failure. The recording functions
-    /// only warn when a save fails; a caller that must not go on without
-    /// the save uses this.
+    /// Save the history now, durably, and report a failure. The recording
+    /// functions only warn when a save fails; a caller that must not go on
+    /// without the save uses this.
+    ///
+    /// The history goes to a new file that is synced and renamed over the
+    /// saved one (see [`replace_durably`]). `obliterate` saves the history
+    /// scrubbed of what it destroys this way before it destroys anything:
+    /// written over the old file in place and not synced, the old history,
+    /// still holding the content, could outlive a power loss that the
+    /// destruction did not.
     pub(crate) fn save_history(&self) -> Result<()> {
-        self.save()
+        replace_durably(&self.state_file, self.serialized()?.as_bytes()).with_context(|| {
+            format!(
+                "Failed to save the history to {}",
+                self.state_file.display()
+            )
+        })
     }
 
     fn save(&self) -> Result<()> {
+        fs::write(&self.state_file, self.serialized()?)?;
+        Ok(())
+    }
+
+    /// The state as it is saved.
+    fn serialized(&self) -> Result<String> {
         let state = SerializableState {
             version: STATE_FORMAT,
             history: self.history.clone(),
@@ -1079,11 +1084,7 @@ impl ShellState {
             active_transaction: self.active_transaction.clone(),
             previous_dir: self.previous_dir.clone(),
         };
-
-        let json = serde_json::to_string_pretty(&state)?;
-        fs::write(&self.state_file, json)?;
-
-        Ok(())
+        Ok(serde_json::to_string_pretty(&state)?)
     }
 
     /// Load state from file
@@ -1487,6 +1488,105 @@ fn normalise_within(root: &Path, raw: &Path) -> PathBuf {
         root.to_path_buf()
     } else {
         normalized
+    }
+}
+
+/// Replace the file at `path` with `bytes`, so that it holds its old bytes
+/// or the new ones, after a crash too, and never a mix of the two.
+///
+/// The bytes go to a new file beside `path`, created exclusively. A name
+/// that already exists is never opened, so a symbolic link planted there
+/// is not followed and nothing elsewhere is written through it. The new
+/// file is synced and renamed over `path`, and the directory is synced so
+/// that the rename is kept.
+fn replace_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Names already taken are skipped. A few tries is enough: the counter
+    // and the process id make a clash with this shell's own files rare.
+    const TRIES: usize = 16;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
+    let mut tries = 0;
+    let (temporary, mut file) = loop {
+        let mut candidate = name.to_os_string();
+        candidate.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let candidate = directory.join(candidate);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tries + 1 < TRIES => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let replaced = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(e) = replaced {
+        // The new file is this shell's own until it is renamed.
+        let _ = fs::remove_file(&temporary);
+        return Err(e);
+    }
+    fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(test)]
+mod replace_durably_tests {
+    use super::*;
+
+    /// A replacement that cannot be renamed into place fails, and leaves no
+    /// new file behind.
+    #[test]
+    fn a_failed_replacement_leaves_nothing_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("taken");
+        // A file cannot be renamed over a directory.
+        fs::create_dir(&target).unwrap();
+
+        assert!(replace_durably(&target, b"new").is_err());
+
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("taken")]);
+    }
+
+    /// A symbolic link at the path itself is replaced by the new file. The
+    /// file it pointed to is not written.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_path_is_replaced_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let victim = temp.path().join("victim");
+        fs::write(&victim, b"VICTIM").unwrap();
+        let target = temp.path().join("saved");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+
+        replace_durably(&target, b"new").unwrap();
+
+        assert_eq!(fs::read(&victim).unwrap(), b"VICTIM");
+        assert!(!fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
     }
 }
 

@@ -526,3 +526,61 @@ fn an_obliteration_that_fails_part_way_is_recorded_as_failed() {
         "the history has no record of the obliteration"
     );
 }
+
+/// The scrubbed archive is written to a new file beside the archive and
+/// renamed into place. That file was created under a fixed name
+/// (`<archive>.scrub`), and a symbolic link planted under that name was
+/// followed: the file it pointed to was emptied and overwritten.
+#[test]
+fn the_archive_is_rewritten_without_following_a_planted_link() {
+    let (sandbox, mut state) = sandbox();
+    let archive = sandbox.outside.join("history-archive.jsonl");
+    state.max_history_size = Some(1);
+    state.history_archive_path = Some(archive.clone());
+    fs::write(sandbox.root.join("f"), "ARCHIVED-SECRET").unwrap();
+    fs::write(sandbox.root.join("other"), "OTHER-CONTENT").unwrap();
+    vsh::commands::rm(&mut state, "f", false).unwrap();
+    vsh::commands::undo(&mut state, 1, false).unwrap();
+    vsh::commands::rm(&mut state, "other", false).unwrap();
+    let victim = sandbox.outside.join("victim");
+    fs::write(&victim, "VICTIM").unwrap();
+    symlink(&victim, sandbox.outside.join("history-archive.jsonl.scrub")).unwrap();
+
+    obliterate_path(&mut state, "f", false, true).unwrap();
+
+    assert_eq!(fs::read(&victim).unwrap(), b"VICTIM");
+    let archived: Vec<vsh::state::Operation> = fs::read_to_string(&archive)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!archived.iter().any(|op| holds(op, b"ARCHIVED-SECRET")));
+    assert!(archived.iter().any(|op| holds(op, b"OTHER-CONTENT")));
+}
+
+/// Before anything is destroyed, the history scrubbed of the content is
+/// written to a new file, synced, and renamed over the saved history. It
+/// was written over the old file in place and not synced, so after a power
+/// loss the old history, still holding the content, could outlive the
+/// destroyed file. That the new file is synced cannot be seen from here;
+/// that it is a new file renamed into place can.
+#[test]
+fn the_scrubbed_history_is_saved_to_a_new_file_before_destruction() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (sandbox, mut state) = sandbox();
+    fs::write(sandbox.root.join("f"), "SECRET").unwrap();
+    vsh::commands::rm(&mut state, "f", false).unwrap();
+    vsh::commands::undo(&mut state, 1, false).unwrap();
+    let saved = sandbox.root.join(".vsh_state.json");
+    let before = fs::metadata(&saved).unwrap().ino();
+
+    obliterate_path(&mut state, "f", false, true).unwrap();
+
+    assert_ne!(
+        fs::metadata(&saved).unwrap().ino(),
+        before,
+        "the history was rewritten in place"
+    );
+    assert!(!sandbox.root.join("f").exists());
+}
