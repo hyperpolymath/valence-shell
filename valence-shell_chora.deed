@@ -22,7 +22,9 @@
 ; owner affirmation (:affirmed, :affirmed-by) that no translator may supply.
 ;
 ; Anything with no mapping-table row is kept as a comment in the clause it
-; belonged to, with a ledger row. Nothing was invented to fill a field.
+; belonged to, except what is archived only: the STATE journal sections and
+; the retired directory's own manifest and README (ledger S-6 to S-9, G-1,
+; R-1). Each has a ledger row. Nothing was invented to fill a field.
 ; Out of scope for this change (ledger O-1 to O-9): .machine_readable/CLADE.a2ml,
 ; the contractiles, bot_directives, ECHO_TYPES_OCHRANCE_BRIDGE.a2ml,
 ; IDRIS2_AXIOMS.a2ml, integrations/*.a2ml, the root 0-AI-MANIFEST.a2ml,
@@ -53,7 +55,8 @@
   ; ---- META.a2ml (family 2) ------------------------------------------------
   ; No (meta …) clause: every source key sits under [metadata], and the family-2
   ; table carries only version and last-updated there, which the source lacks.
-  ; The keys fail closed (ledger M-1 to M-5). Verbatim, for reference:
+  ; The keys fail closed (ledger M-1 to M-5). The source values, for reference
+  ; (the notes in parentheses are added):
   ;   [metadata] project = "valence-shell"   (the deed's :canonical-name)
   ;   [metadata] author = "Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>"
   ;   [metadata] license = "MPL-2.0"          (licence surface: owner only)
@@ -83,6 +86,7 @@
   ; (it adds the bridge forbidden moves), so D4-1 fails it closed. A populated
   ; constraint is an edict for Mustfile.deed (A7 YL3), which is out of scope.
   ; Kept verbatim (ledger A-2):
+  ;   What AI agents must NOT do:
   ;   - Never use banned language patterns (believe_me, unsafeCoerce, etc.)
   ;   - Never commit secrets or credentials
   ;   - Never use banned languages (TypeScript, Python, Go, etc.)
@@ -94,10 +98,17 @@
   ;       no "Ochrance cryptographic integrity" while upstream gaps remain.
   ;     See docs/ECHO-TYPES-OCHRANCE-BRIDGE.adoc + MUST.contractile invariants-bridge.
   ;     CI-enforced via .github/scripts/check-bridge-forbidden-phrases.sh.
-  ; [bridge-aware-rules] has no table row (ledger A-3). Verbatim:
+  ; [bridge-aware-rules] has no table row (ledger A-3). Verbatim, its own
+  ; comments included:
+  ;   # Bridge entry points agents must read before changing related code/docs.
   ;   read-first = "docs/ECHO-TYPES-OCHRANCE-BRIDGE.adoc"
   ;   manifest = ".machine_readable/ECHO_TYPES_OCHRANCE_BRIDGE.a2ml"
-  ;   status = "documentation-and-orientation-only"; mechanised = false
+  ;   status = "documentation-and-orientation-only"
+  ;   mechanised = false
+  ;   # When working on Lean→Rust correspondence, RMR/RMO vocabulary, or
+  ;   # Ochrance attestation surfaces, the bridge doc's forbidden-moves
+  ;   # section MUST be re-checked. Cross-doc echo-types audit obligation
+  ;   # also applies (per estate memory feedback_proofs_must_check_and_cross_doc_echo_types).
   ;   echo-types-audit-required = true
   ;   ci-enforcement-script = ".github/scripts/check-bridge-forbidden-phrases.sh"
   ;   ci-workflow = ".github/workflows/bridge-forbidden-phrases.yml"

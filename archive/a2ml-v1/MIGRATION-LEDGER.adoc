@@ -119,7 +119,7 @@ archive is verbatim and an SPDX edit is the owner's (owner input, row X-1).
 | ID | Item | Disposition
 | A-1 | `[metadata] version`, `last-updated`; `[agent-permissions]` | Emitted: `:version "0.1.0"`, `:last-updated "2026-03-16"`, `(permissions :source #t :tests #t :docs #t :config #t :create-files #t)`.
 | A-2 | `[agent-constraints]` (comment-carried) | D4-1: the block diverges from template canon (it adds the bridge forbidden moves), so it fails closed. The family-4 table says a populated constraint is an edict, a `(rule …)` in `Mustfile.deed` (A7 YL3), and the contractiles are out of scope (O-2). Kept verbatim as deed comments. Owner input: the edicts, when the contractiles migrate.
-| A-3 | `[bridge-aware-rules]` | No table row. Kept verbatim as deed comments. The CI script and workflow it names exist and still run.
+| A-3 | `[bridge-aware-rules]` | No table row. Kept verbatim as deed comments, with the section's own two comments: the read-first note, and the rule that the bridge document's forbidden-moves section MUST be re-checked when working on Lean→Rust correspondence, RMR/RMO vocabulary or Ochrance attestation surfaces, together with the cross-document echo-types audit obligation it cites. (The first deed draft dropped those comments while calling the block verbatim; corrected after CodeRabbit review on #229.) The CI script and workflow it names exist and still run.
 | A-4 | `[maintenance-integrity]`, `[methodology]`, `[automation-hooks]` | Absent from the source, so `(integrity …)`, `(methodology …)` and `(hooks …)` are not emitted. The integrity booleans are not copied from the estate template: that would invent per-repo state.
 |===
 
@@ -155,7 +155,7 @@ archive is verbatim and an SPDX edit is the owner's (owner input, row X-1).
 | S-5 | `[project-context] name`, `bridge-status`, `bridge-doc`, `bridge-a2ml` | Not emitted; the name is `:canonical-name`, and the bridge facts are carried by the bridge documents (E-4).
 | S-6 | `[recent-work-2026-07-01]`, `[recent-work-2026-06-02]`, `[recent-work]`, `[session-history]` | Journal. Archived, not translated (v2 thin-journal doctrine). The record continues in `CHANGELOG.adoc` and git history.
 | S-7 | `[coq-proof-status]` | Derivable counts and their prose. Archived. The live authorities are `docs/PROOF_HOLES_AUDIT.adoc` and `EXPLAINME.adoc` (Proof Ledger); the docs that pointed at this block now point there or at the archive (U-3, U-4).
-| S-8 | `[dogfooding-status]` | Journal-shaped disclosure. Archived. `ROADMAP.adoc` still asks for it to be added to `STATE.a2ml` (U-6).
+| S-8 | `[dogfooding-status]` | Journal-shaped disclosure. Archived. The `ROADMAP.adoc` task to record dogfooding status is kept with its target marked pending; where the status lives is owner input (U-6).
 | S-9 | `[crg]` (grade C, audit notes) | No home in option B. Archived; the dated audit is `docs/governance/CRG-AUDIT-2026-04-18.adoc`.
 |===
 
@@ -225,6 +225,7 @@ archive is verbatim and an SPDX edit is the owner's (owner input, row X-1).
 | standards `deed_canon` reader (from `scripts/check-canon-lockstep.sh`) | PASS | Reads `2.1.5` and both hashes.
 | `.github/scripts/check-bridge-forbidden-phrases.sh` | PASS | Run after the edits.
 | `git grep -n '6a2/'` | 1 live hit, an owner item | The frozen `Mustfile.a2ml` checks (O-2). Every other hit is in this archive and ledger, a `CHANGELOG.adoc` history entry (this change's included), a dated audit record, or the out-of-scope subproject (O-9).
+| Re-check 2026-12-07, after the comment fixes to A-2, A-3, the META note and the header | PASS | `deed_lint` passes at standards `151276d6` and at `209320a`. The `--ast-json` output is byte-identical before and after, so only comments changed. The four clause checks and the phrase check pass again.
 |===
 
 == Open items (owner)
