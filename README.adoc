@@ -53,16 +53,16 @@ Valence Shell is a research shell built around reversible operations. Unlike tra
 
 [NOTE]
 ====
-*Measured, not claimed.* `impl/rust-cli/tests/conformance_battery.rs` starts the built shell on 128 everyday command lines and compares the result with bash. On 2026-11-18, 69 match. The cases that fail are listed in `impl/rust-cli/tests/conformance/known_failing.txt`, which may only shrink. Below, `[x]` means it works through the built shell, `[~]` means in part, and the limit is stated.
+*Measured, not claimed.* `impl/rust-cli/tests/conformance_battery.rs` starts the built shell on 128 everyday command lines and compares the result with bash. On 2026-12-07, 82 match (69 on 2026-11-18, before the word expansion of valence-shell#242 was restored on main). The cases that fail are listed in `impl/rust-cli/tests/conformance/known_failing.txt`, which may only shrink. Below, `[x]` means it works through the built shell, `[~]` means in part, and the limit is stated.
 ====
 
 * [~] Built-in file commands with undo: `mkdir`, `rmdir`, `touch`, `rm`, `cp`, `mv`, `ln -s`, `chmod`, `chown`, in their plain forms only (one operand each; two for `cp`, `mv` and `ln -s`; a mode or an owner and then one file for `chmod` and `chown`; no options, the `-s` of `ln -s` apart). An option or an extra operand is refused and nothing is done
-* [ ] Wildcard, brace and tilde expansion: applied only when the command also has a redirection
-* [ ] Quoting: a quoted `*`, `?`, `[`, `{` or `~` reaches other programs with a backslash added
+* [~] Wildcard, brace and tilde expansion: applied to the arguments of programs, of `echo` and of pipeline stages. The operands of the built-in file commands are not expanded (`mkdir q*` makes a directory named `q*`), and a wildcard in a `for` list gives one item holding every match
+* [~] Quoting: a quoted `*`, `?`, `[`, `{` or `~` reaches other programs as written, but one that comes from a variable's value arrives with a backslash added (`x='*'; echo "$x"` prints `\*`)
 * [x] Unix Pipelines: Multi-stage pipelines of external programs (`cmd1 | cmd2 | cmd3`)
 * [~] I/O Redirections: `>`, `>>`, `<` and here strings work. A redirection on a built-in command is resolved inside the session root, so `2>/dev/null` fails there
 * [~] Process Substitution: `<(cmd)` and `>(cmd)` are in the source; not exercised by the battery
-* [~] Arithmetic Expansion: `$((expr))` works as the whole value of an assignment, not inside an argument
+* [~] Arithmetic Expansion: `$((expr))` works in an assignment and inside an argument; the `(( ))` command, `let` and the C-style `for` do not
 * [~] Here Documents: here strings (`<<<word`) work; a here document passed with `-c` does not
 * [~] Job Control: `&` at the end of a line and `jobs` work; Ctrl-Z does not suspend a running program
 * [~] Shell Variables: assignment and expansion work; `export` does not reach the programs that are run
@@ -72,7 +72,7 @@ Valence Shell is a research shell built around reversible operations. Unlike tra
 * [x] Friendly Errors: fish-style helpful error messages
 * [x] Smart Pager: Auto-paging for long output
 * [x] Help: `help` lists the commands and `help <command>` describes one; there are no manual pages
-* [x] 794 Tests Passing: Unit, correspondence, integration, property, security, doctests (0 failures, 14 ignored) — `tested-only` in the proof ledger, not proofs
+* [x] 997 Tests Passing (2026-12-07): Unit, correspondence, integration, property, security, doctests (0 failures, 14 ignored) — `tested-only` in the proof ledger, not proofs
 
 == Implementation
 * [x] Advanced-prototype Rust CLI: 95% feature-complete shell (NOT production-ready — see <<_verification_status>>)
