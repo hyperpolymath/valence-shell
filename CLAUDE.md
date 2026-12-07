@@ -55,8 +55,10 @@ Works through the built shell (passing battery cases, or checked by hand interac
 
 In the source and unit-tested, but NOT working through the built shell (battery cases fail):
 
-- Expansion of the operands of built-in file commands (`mkdir q*` makes a directory named
-  `q*`); a glob in a `for` list gives one item holding every match (`for f in q*`)
+- Wildcard and brace expansion of the operands of built-in file commands (`mkdir q*` makes
+  a directory named `q*`); variables and `~` are expanded there, but an expanded `~` is an
+  absolute path and is resolved inside the session root (`touch ~/x` acts on
+  `<root>$HOME/x`); a glob in a `for` list gives one item holding every match (`for f in q*`)
 - A `*`, `?`, `[`, `{` or `~` that comes from a variable's value reaches programs with a
   backslash added (`x='*'; echo "$x"` prints `\*`); written quoted in the command, it arrives
   as written
