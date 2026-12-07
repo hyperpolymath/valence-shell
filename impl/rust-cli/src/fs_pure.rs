@@ -65,20 +65,67 @@ use std::path::Path;
 ///
 /// On non-Linux targets this is equivalent to [`File::open`].
 pub fn open_pure(path: &Path) -> io::Result<File> {
+    open_noatime(File::options().read(true), 0, path)
+}
+
+/// Open an existing file for reading and writing through one handle, with the
+/// same `O_NOATIME` handling as [`open_pure`] for the reads.
+///
+/// For callers that read a file and then change it: one handle means what
+/// was read and what is changed are the same file, even if the path is
+/// renamed or replaced in between. The file is not created or truncated.
+pub fn open_pure_read_write(path: &Path) -> io::Result<File> {
+    open_noatime(File::options().read(true).write(true), 0, path)
+}
+
+/// Open a regular file for reading without blocking, with the same
+/// `O_NOATIME` handling as [`open_pure`].
+///
+/// For reads of a path that may have been replaced by something other than a
+/// regular file: `O_NONBLOCK` keeps the open of a FIFO with no writer from
+/// waiting, and anything that is not a regular file is refused with
+/// [`io::ErrorKind::InvalidInput`] once it is open. Reads from a regular file
+/// are not affected by `O_NONBLOCK`.
+pub fn open_pure_regular(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = open_noatime(File::options().read(true), libc::O_NONBLOCK, path)?;
+    #[cfg(not(unix))]
+    let file = open_pure(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open with `O_NOATIME` on Linux, without it if the kernel refuses the flag.
+/// `flags` are further `open(2)` flags for Unix targets (ignored elsewhere).
+fn open_noatime(options: &mut std::fs::OpenOptions, flags: i32, path: &Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = File::options();
-        opts.read(true).custom_flags(libc::O_NOATIME);
-        match opts.open(path) {
-            Ok(f) => Ok(f),
-            Err(e) if e.raw_os_error() == Some(libc::EPERM) => File::open(path),
-            Err(e) => Err(e),
+        match options
+            .clone()
+            .custom_flags(flags | libc::O_NOATIME)
+            .open(path)
+        {
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                options.custom_flags(flags).open(path)
+            }
+            result => result,
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
-        File::open(path)
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(flags).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = flags;
+        options.open(path)
     }
 }
 
