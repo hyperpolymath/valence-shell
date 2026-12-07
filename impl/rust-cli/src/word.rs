@@ -277,13 +277,14 @@ impl Expansion {
             .collect()
     }
 
-    /// Wait for the process substitutions and remove their FIFOs.
-    pub fn cleanup(self) {
-        for proc_sub in self.process_subs {
-            if let Err(e) = proc_sub.cleanup() {
-                eprintln!("Warning: Failed to cleanup process substitution: {}", e);
-            }
-        }
+    /// The command that used these arguments has finished. Its process
+    /// substitutions go to the job table, which closes the shell's ends and
+    /// settles them now and at each later safe point, without waiting: a
+    /// child that is still running (`echo <(sleep 5)`) does not hold up the
+    /// next command, as in bash. One that is still running at exit is left
+    /// to finish.
+    pub fn finish(self, jobs: &mut crate::job::JobTable) {
+        jobs.finish_process_subs(self.process_subs);
     }
 }
 

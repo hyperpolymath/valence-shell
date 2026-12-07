@@ -339,3 +339,24 @@ fn an_output_substitution_still_working_at_exit_leaves_no_fifo() {
     );
     assert_eq!(fifos_of(run.pid), Vec::<String>::new());
 }
+
+#[test]
+fn a_command_does_not_wait_for_a_substitution_it_never_reads() {
+    // `echo <(sleep 5)` prints the path and is done. The shell must go on
+    // at once, as bash does, and settle the substitution later.
+    let dir = TempDir::new().unwrap();
+    let started = Instant::now();
+    let run = vsh(
+        dir.path(),
+        "echo <(sleep 5)\n/bin/true <(sleep 5)\necho after",
+        20,
+    );
+    let took = started.elapsed();
+    assert!(run.success);
+    assert!(run.stdout.contains("after"), "stdout: {}", run.stdout);
+    assert!(
+        took < Duration::from_secs(3),
+        "the shell waited {took:?} for substitutions nothing read"
+    );
+    assert_eq!(fifos_of(run.pid), Vec::<String>::new());
+}

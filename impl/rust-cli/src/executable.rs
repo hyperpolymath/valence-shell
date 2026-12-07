@@ -620,7 +620,7 @@ impl Command {
                         crate::process_sub::while_inherited(&expansion.process_subs, || {
                             execute_function_call(&func_def, &expansion.lossy_fields(), state)
                         });
-                    expansion.cleanup();
+                    expansion.finish(&mut state.jobs);
                     return result;
                 }
 
@@ -649,7 +649,7 @@ impl Command {
                         // No job: nothing will use the substitutions.
                         Err(e) => {
                             eprintln!("{}: {}", expanded_program, e);
-                            expansion.cleanup();
+                            expansion.finish(&mut state.jobs);
                         }
                     }
 
@@ -677,7 +677,7 @@ impl Command {
                             127
                         });
 
-                    expansion.cleanup();
+                    expansion.finish(&mut state.jobs);
 
                     Ok(ExecutionResult::ExternalCommand { exit_code })
                 }
@@ -722,11 +722,7 @@ impl Command {
                     127
                 });
 
-                crate::word::Expansion {
-                    fields: Vec::new(),
-                    process_subs,
-                }
-                .cleanup();
+                state.jobs.finish_process_subs(process_subs);
 
                 Ok(ExecutionResult::ExternalCommand { exit_code })
             }
@@ -856,7 +852,7 @@ impl Command {
                         Ok(())
                     })?;
                 }
-                expansion.cleanup();
+                expansion.finish(&mut state.jobs);
                 Ok(ExecutionResult::Success)
             }
 
