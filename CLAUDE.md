@@ -22,9 +22,9 @@ Opus audit session that fixed all broken tests, real bugs, and documentation.
 
 ### What Actually Works (v0.9.0)
 
-**Measured, not claimed (2026-11-17, gate G0).** `impl/rust-cli/tests/conformance_battery.rs`
+**Measured, not claimed (gate G0; re-measured 2026-12-07).** `impl/rust-cli/tests/conformance_battery.rs`
 starts the built shell on 128 everyday command lines and compares the result with bash:
-**69 match**. The cases that fail are listed in
+**82 match**. The cases that fail are listed in
 `impl/rust-cli/tests/conformance/known_failing.txt`. That list is a ratchet: it may only
 shrink, and a case may not be added to it to make a build pass.
 
@@ -39,7 +39,11 @@ Works through the built shell (passing battery cases, or checked by hand interac
 - `>`, `>>`, `<` and here strings (`<<<word`); `&&` and `||`
 - `test`, `[ ... ]`, and `[[ ... ]]` on its own; `if/elif/else`, `while`, a single `for`, `case`
 - Functions, `local`, `return`; `$VAR`, `${VAR}`, `${VAR:-default}`, `${#VAR}`, `${VAR:o:n}`
-- `$((expr))`, and `$(cmd)` of another program, as the whole value of an assignment
+- `$((expr))`, `$(cmd)`, backquotes and `$$`, also inside an argument (a pipeline
+  inside `$(...)` is refused)
+- Glob, brace and tilde expansion for external commands, `echo`, pipeline stages and
+  function calls (`cat *.txt`, `echo {a,b}{1,2}`); a quoted `*`, `?`, `[`, `{` or `~`
+  reaches other programs unchanged
 - `echo`, `printf`, `eval`, `set --`, `set -e`, `alias`, `trap ... EXIT`, `exit N`
 - A command that fails fails only itself, with a status: the next command of a script,
   a function or a loop runs, and `||` runs its right side
@@ -51,10 +55,9 @@ Works through the built shell (passing battery cases, or checked by hand interac
 
 In the source and unit-tested, but NOT working through the built shell (battery cases fail):
 
-- Glob, brace and tilde expansion: applied only when the command also has a redirection
-- `$((expr))` and `$(cmd)` inside an argument (`echo $((1+2))` prints the text); backquotes
-- A quoted `*`, `?`, `[`, `{` or `~` reaches other programs with a backslash added
-- `${VAR#pat}`, `${VAR%pat}`, `${VAR^^}` (give an empty string); `$$`
+- Glob expansion in the operands of built-in file commands (`rm *.txt` looks for a file
+  named `*.txt`); `{1..5}` sequences
+- `${VAR#pat}`, `${VAR%pat}`, `${VAR^^}` (give an empty string)
 - Nested `for` loops (silently wrong), `break`, `continue`, `! cmd`
 - Subshells, brace groups in pipelines, arrays, `(( ))`, the C-style `for`
 - `export` and `VAR=value cmd` do not reach the program being run

@@ -285,7 +285,8 @@ pub struct ShellState {
     pub last_exit_code: i32,
 
     /// Whether a person is typing into this shell. Set by the interactive
-    /// loops. A script, or `-c`, leaves it unset.
+    /// loops. A script, or `-c`, leaves it unset: it has no reader for job
+    /// notices, so none are queued.
     pub interactive: bool,
 
     /// `set -e`: a simple command that fails ends the shell, with its status.
@@ -327,10 +328,6 @@ pub struct ShellState {
     /// Messages about background jobs that have ended (`[1]+  Done  cmd`),
     /// printed by the interactive shell before its next prompt.
     pub job_notices: Vec<String>,
-
-    /// True in an interactive shell, which prints job notices. A script or
-    /// `-c` run has no reader for them, so none are queued.
-    pub interactive: bool,
 
     /// Named checkpoints mapping name → history index at checkpoint time
     pub checkpoints: HashMap<String, (usize, DateTime<Utc>)>,
@@ -401,7 +398,6 @@ impl ShellState {
             fifo_counter: std::sync::atomic::AtomicUsize::new(0),
             jobs: crate::job::JobTable::new(),
             job_notices: Vec::new(),
-            interactive: false,
             checkpoints: HashMap::new(),
             functions: FunctionTable::new(),
             traps: TrapTable::new(),
