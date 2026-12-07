@@ -13,12 +13,34 @@ mod fixtures;
 use fixtures::sandbox;
 use std::fs;
 use std::os::unix::fs::symlink;
+use vsh::executable::ExecutionResult;
 use vsh::parser::parse_command;
 use vsh::state::ShellState;
 use vsh::ExecutableCommand;
 
 fn run(state: &mut ShellState, command: &str) -> anyhow::Result<()> {
     parse_command(command)?.execute(state).map(|_| ())
+}
+
+/// Runs `command` and says whether it failed. A command that fails is not
+/// an error to whatever runs it: it prints why and ends with status 1.
+fn fails(state: &mut ShellState, command: &str) -> bool {
+    match parse_command(command).and_then(|command| command.execute(state)) {
+        Ok(ExecutionResult::ExternalCommand { exit_code }) => exit_code != 0,
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// What the built shell printed on standard error, and its status, for
+/// `script` run in `root`. Why a command was refused is printed, so these
+/// cases read it from a process of their own.
+fn refusal(root: &std::path::Path, script: &str) -> (String, Option<i32>) {
+    let output = shell(root, script);
+    (
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code(),
+    )
 }
 
 #[test]
@@ -59,7 +81,7 @@ fn cd_cannot_go_above_the_root() {
 
     // An absolute path outside the root is refused.
     let outside = sandbox.outside.to_str().unwrap().to_string();
-    assert!(run(&mut state, &format!("cd {outside}")).is_err());
+    assert!(fails(&mut state, &format!("cd {outside}")));
     assert_eq!(state.cwd(), sandbox.root);
 }
 
@@ -71,12 +93,11 @@ fn cd_does_not_follow_a_symlink_out_of_the_root() {
     fs::create_dir(sandbox.root.join("real")).unwrap();
     symlink("real", sandbox.root.join("in")).unwrap();
 
-    let refused = run(&mut state, "cd out").unwrap_err();
-    assert!(
-        refused.to_string().contains("outside the session root"),
-        "{refused}"
-    );
+    assert!(fails(&mut state, "cd out"));
     assert_eq!(state.cwd(), sandbox.root);
+    let (message, status) = refusal(&sandbox.root, "cd out");
+    assert!(message.contains("outside the session root"), "{message}");
+    assert_eq!(status, Some(1));
 
     // A link that stays inside the root is followed.
     run(&mut state, "cd in").unwrap();
@@ -255,13 +276,11 @@ fn a_directory_whose_name_is_not_text_is_not_entered() {
     fs::create_dir(&odd).unwrap();
     symlink(&odd, sandbox.root.join("link")).unwrap();
 
-    let refused = run(&mut state, "cd link").unwrap_err();
-
-    assert!(
-        format!("{refused:#}").contains("not valid UTF-8"),
-        "{refused:#}"
-    );
+    assert!(fails(&mut state, "cd link"));
     assert_eq!(state.cwd(), sandbox.root);
+    let (message, status) = refusal(&sandbox.root, "cd link");
+    assert!(message.contains("not valid UTF-8"), "{message}");
+    assert_eq!(status, Some(1));
 }
 
 /// A relative path is resolved against the working directory as a path,
@@ -369,4 +388,28 @@ fn a_real_path_inside_the_root_names_that_file() {
     assert!(sandbox.root.join("sub/made").is_file());
     assert!(sandbox.root.join("sub/dir").is_dir());
     assert!(sandbox.root.join("sub/second").is_file());
+}
+
+/// `~+` and `~-` in the arguments of a program name the shell's own working
+/// directory and the one before it, as they do for built-in commands. The
+/// arguments of programs are expanded by `crate::word`, which read the
+/// process's `PWD` and `OLDPWD`: after `cd sub`, `~+` named the session root
+/// and `~-` named wherever the shell's parent had been.
+#[test]
+fn tilde_plus_and_minus_in_program_arguments_follow_cd() {
+    let (sandbox, _state) = sandbox();
+    fs::create_dir(sandbox.root.join("sub")).unwrap();
+
+    let output = shell(
+        &sandbox.root,
+        r#"cd sub; sh -c 'printf "%s\n" "$@"' _ ~+ ~-"#,
+    );
+
+    let root = sandbox.root.display();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{root}/sub\n{root}\n"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

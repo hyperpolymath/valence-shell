@@ -332,6 +332,20 @@ pub struct ShellState {
     /// Last exit code from external command (for $? support)
     pub last_exit_code: i32,
 
+    /// Whether a person is typing into this shell. Set by the interactive
+    /// loops. A script, or `-c`, leaves it unset. Only an interactive shell
+    /// queues job notices: a script has no reader for them.
+    pub interactive: bool,
+
+    /// `set -e`: a simple command that fails ends the shell, with its status.
+    pub errexit: bool,
+
+    /// How many contexts are open in which `set -e` does not apply: the
+    /// condition of `if`, `elif`, `while` and `until`, and every command of
+    /// an `&&` or `||` list but the last. A function called there is inside
+    /// the context too.
+    pub errexit_suppressed: usize,
+
     /// Previous directory for cd - support
     pub previous_dir: Option<PathBuf>,
 
@@ -362,10 +376,6 @@ pub struct ShellState {
     /// Messages about background jobs that have ended (`[1]+  Done  cmd`),
     /// printed by the interactive shell before its next prompt.
     pub job_notices: Vec<String>,
-
-    /// True in an interactive shell, which prints job notices. A script or
-    /// `-c` run has no reader for them, so none are queued.
-    pub interactive: bool,
 
     /// Named checkpoints mapping name → history index at checkpoint time
     pub checkpoints: HashMap<String, (usize, DateTime<Utc>)>,
@@ -429,6 +439,9 @@ impl ShellState {
             transactions: Vec::new(),
             state_file,
             last_exit_code: 0,
+            interactive: false,
+            errexit: false,
+            errexit_suppressed: 0,
             previous_dir: None,
             variables: HashMap::new(),
             exported_vars: HashSet::new(),
@@ -438,7 +451,6 @@ impl ShellState {
             fifo_counter: std::sync::atomic::AtomicUsize::new(0),
             jobs: crate::job::JobTable::new(),
             job_notices: Vec::new(),
-            interactive: false,
             checkpoints: HashMap::new(),
             functions: FunctionTable::new(),
             traps: TrapTable::new(),

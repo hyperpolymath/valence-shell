@@ -10,7 +10,7 @@ mod fixtures;
 
 use anyhow::Result;
 use tempfile::tempdir;
-use vsh::executable::ExecutableCommand;
+use vsh::executable::{ExecutableCommand, ExecutionResult};
 use vsh::parser::{expand_variables, parse_command};
 use vsh::state::ShellState;
 
@@ -159,9 +159,11 @@ fn cd_with_tilde_is_confined_to_the_session_root() -> Result<()> {
         "this test needs HOME outside the session root"
     );
 
-    let refused = parse_command("cd ~")?.execute(&mut state);
+    // A command that fails ends with status 1; it is not an error to the
+    // caller.
+    let refused = parse_command("cd ~")?.execute(&mut state)?;
     assert!(
-        refused.is_err(),
+        matches!(refused, ExecutionResult::ExternalCommand { exit_code: 1 }),
         "cd to a home outside the root must be refused"
     );
     assert_eq!(state.root, root, "the session root never moves");

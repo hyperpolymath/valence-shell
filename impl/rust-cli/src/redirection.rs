@@ -54,6 +54,13 @@ where
     // original state), run the command, and record what the set-up
     // changed, whatever becomes of the command.
     RedirectSetup::run(redirects, state, |redirect_setup, state| {
+        // Only a redirection of standard output needs the output captured.
+        // With `2> file` or `< file` alone, capturing it threw it away:
+        // `echo hi 2>err` printed nothing.
+        if resolved_redirects.is_empty() {
+            return f(state);
+        }
+
         // Capture stdout
         let mut buffer = gag::BufferRedirect::stdout()?;
 
