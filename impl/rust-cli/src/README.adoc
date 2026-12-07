@@ -53,8 +53,9 @@ Tests live in `../tests/`; the FFI library lives in `../../../ffi/rust/`
 | `functions.rs`       | Shell function table + frame stack.
 | `redirection.rs`     | I/O redirection setup (`>`, `>>`, `<`, `2>`,
                          `&>`, `2>&1`).
-| `process_sub.rs`     | Process substitution `<(cmd)` / `>(cmd)` via
-                         FIFO.
+| `process_sub.rs`     | Process substitution `<(cmd)` / `>(cmd)` via an
+                         anonymous pipe named `/dev/fd/N`; a FIFO where
+                         `/dev/fd` is missing.
 | `posix_builtins.rs`  | POSIX-defined builtins (echo, read, source,
                          eval, set, unset, true, false, ...).
 | `test_command.rs`    | `test` / `[` / `[[ ]]` conditionals.

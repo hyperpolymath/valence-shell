@@ -22,9 +22,10 @@ Opus audit session that fixed all broken tests, real bugs, and documentation.
 
 ### What Actually Works (v0.9.0)
 
-**Measured, not claimed (2026-11-17, gate G0).** `impl/rust-cli/tests/conformance_battery.rs`
-starts the built shell on 128 everyday command lines and compares the result with bash:
-**69 match**. The cases that fail are listed in
+**Measured, not claimed (2026-12-07; gate G0 first measured 2026-11-17).**
+`impl/rust-cli/tests/conformance_battery.rs` starts the built shell on 128 everyday command
+lines and compares the result with bash: **82 match** (69 before the word expansion of
+valence-shell#242 was restored on main). The cases that fail are listed in
 `impl/rust-cli/tests/conformance/known_failing.txt`. That list is a ratchet: it may only
 shrink, and a case may not be added to it to make a build pass.
 
@@ -39,7 +40,10 @@ Works through the built shell (passing battery cases, or checked by hand interac
 - `>`, `>>`, `<` and here strings (`<<<word`); `&&` and `||`
 - `test`, `[ ... ]`, and `[[ ... ]]` on its own; `if/elif/else`, `while`, a single `for`, `case`
 - Functions, `local`, `return`; `$VAR`, `${VAR}`, `${VAR:-default}`, `${#VAR}`, `${VAR:o:n}`
-- `$((expr))`, and `$(cmd)` of another program, as the whole value of an assignment
+- `$((expr))`, backquotes, and `$(cmd)` of another program (not of a shell function), in an
+  assignment or inside an argument; `$$`
+- Glob, brace and tilde expansion in the arguments of programs, of `echo` and of pipeline
+  stages
 - `echo`, `printf`, `eval`, `set --`, `set -e`, `alias`, `trap ... EXIT`, `exit N`
 - A command that fails fails only itself, with a status: the next command of a script,
   a function or a loop runs, and `||` runs its right side
@@ -51,10 +55,12 @@ Works through the built shell (passing battery cases, or checked by hand interac
 
 In the source and unit-tested, but NOT working through the built shell (battery cases fail):
 
-- Glob, brace and tilde expansion: applied only when the command also has a redirection
-- `$((expr))` and `$(cmd)` inside an argument (`echo $((1+2))` prints the text); backquotes
-- A quoted `*`, `?`, `[`, `{` or `~` reaches other programs with a backslash added
-- `${VAR#pat}`, `${VAR%pat}`, `${VAR^^}` (give an empty string); `$$`
+- Expansion of the operands of built-in file commands (`mkdir q*` makes a directory named
+  `q*`); a glob in a `for` list gives one item holding every match (`for f in q*`)
+- A `*`, `?`, `[`, `{` or `~` that comes from a variable's value reaches programs with a
+  backslash added (`x='*'; echo "$x"` prints `\*`); written quoted in the command, it arrives
+  as written
+- `${VAR#pat}`, `${VAR%pat}`, `${VAR^^}` (give an empty string)
 - Nested `for` loops (silently wrong), `break`, `continue`, `! cmd`
 - Subshells, brace groups in pipelines, arrays, `(( ))`, the C-style `for`
 - `export` and `VAR=value cmd` do not reach the program being run
