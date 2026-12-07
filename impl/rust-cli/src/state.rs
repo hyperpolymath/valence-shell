@@ -285,8 +285,8 @@ pub struct ShellState {
     pub last_exit_code: i32,
 
     /// Whether a person is typing into this shell. Set by the interactive
-    /// loops. A script, or `-c`, leaves it unset: it has no reader for job
-    /// notices, so none are queued.
+    /// loops. A script, or `-c`, leaves it unset. Only an interactive shell
+    /// queues job notices: a script has no reader for them.
     pub interactive: bool,
 
     /// `set -e`: a simple command that fails ends the shell, with its status.

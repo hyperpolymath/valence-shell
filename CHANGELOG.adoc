@@ -31,6 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The timing race in `background_job_reaper_tests` (the FIFO of an ended
   job still present at the next command under load) is gone with the FIFO.
 
+=== Fixed — 2026-12-07 (main builds again after #233)
+
+- Main did not build after #233 was merged: the `vsh` library failed with
+  nine errors. A merge on the #233 branch had kept that branch's copy of
+  `executable.rs`, `parser.rs`, `repl.rs`, `enhanced_repl.rs` and
+  `state.rs`, which dropped #242's changes to those files while #242's
+  other files stayed. The merge is redone with both sides kept: #242's
+  word expansion and job reaping are back, next to #233's refusals and
+  status handling.
+- With word expansion back, 13 more cases of the conformance battery match
+  bash (82 of 128), and `known_failing.txt` shrinks to 46 cases.
+
 === Fixed — 2026-11-18 (arguments: globs, quote removal)
 
 - Glob expansion now applies to the arguments of every external command,

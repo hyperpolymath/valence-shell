@@ -43,7 +43,8 @@ use crate::state::ShellState;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(state: &mut ShellState) -> Result<()> {
-    // Job notices have a reader here: they print before each prompt.
+    // A person is typing: job notices print before each prompt, and an
+    // `exit` with too many operands reports the error and stays open.
     state.interactive = true;
 
     // Install SIGINT handler for graceful Ctrl+C handling; a failure only

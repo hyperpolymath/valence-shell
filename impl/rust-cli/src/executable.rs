@@ -74,9 +74,6 @@ impl Command {
     /// Run the command itself. A failure can come back as an error here;
     /// [`ExecutableCommand::execute`] turns it into a failed status.
     fn run(&self, state: &mut ShellState) -> Result<ExecutionResult> {
-        // Safe point: collect the background jobs that have ended, and
-        // release their process substitutions, before the next command runs.
-        state.reap_jobs();
         match self {
             // Filesystem operations (reversible)
             Command::Mkdir { path, redirects } => {
@@ -1369,6 +1366,9 @@ impl ExecutableCommand for Command {
     ///
     /// This never returns `Err`. The type stays a `Result` for the callers.
     fn execute(&self, state: &mut ShellState) -> Result<ExecutionResult> {
+        // Safe point: collect the background jobs that have ended, and
+        // release their process substitutions, before the next command runs.
+        state.reap_jobs();
         let result = match self.run(state) {
             Ok(result) => result,
             Err(e) => {
