@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Holes that are open today. See the module documentation.
-const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x"];
+const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q"];
 
 /// Every hole this file tests.
 const ALL_HOLES: &[&str] = &[
@@ -895,4 +895,33 @@ fn a_refused_redirection_leaves_the_other_targets_alone() {
 
     assert!(!refused.status.success(), "{}", text(&refused));
     assert_eq!(read(&sandbox.root.join("out")), "KEEP\n");
+}
+
+/// `chmod` through a symbolic link inside the root reads the mode of the
+/// file it changes. It read the link's own mode (0777 on Linux) and changed
+/// the file's: `chmod u+x l` made the file world-writable, and
+/// `chmod 600 l; undo` set the file to 0777 instead of its earlier mode.
+#[test]
+fn chmod_through_a_link_reads_the_mode_of_the_file_it_changes() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.root.join("f");
+    sandbox.vsh_ok("touch f; chmod 644 f; ln -s f l; chmod u+x l");
+    assert_eq!(mode(&file), 0o744, "chmod u+x through the link");
+    sandbox.vsh_ok("chmod 600 l; undo");
+    assert_eq!(mode(&file), 0o744, "undo of chmod through the link");
+}
+
+/// `chown` through a symbolic link inside the root saves the owner of the
+/// file it changes, so that undo gives the file its own owner back. It
+/// saved the link's owner.
+#[test]
+fn chown_through_a_link_saves_the_owner_of_the_file_it_changes() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.root.join("f");
+    sandbox.vsh_ok("touch f; ln -s f l");
+    let (first, second) = other_owners(&file);
+    sandbox.vsh_ok(&format!("chown {first} f"));
+    let before = owner(&file);
+    sandbox.vsh_ok(&format!("chown {second} l; undo"));
+    assert_eq!(owner(&file), before, "undo of chown through the link");
 }

@@ -25,6 +25,7 @@ pub mod grade;
 pub mod help;
 pub mod highlighter;
 pub mod history;
+pub mod in_root;
 pub mod job;
 pub mod pager;
 pub mod parser;
