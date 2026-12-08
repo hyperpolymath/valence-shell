@@ -74,7 +74,7 @@ pub struct PayloadTooLong(pub usize);
 /// record format, so a journal written in another format is rejected at its
 /// first record and not misread. Version 1 had a 4-byte length field; its
 /// journals were only ever written by development builds of this branch.
-const HEADER_TAG: &[u8] = b"vsh-journal-header-v2";
+const HEADER_TAG: &[u8] = b"vsh-journal-header-v3";
 
 fn checksum(payload: &[u8]) -> [u8; SUM_LEN] {
     Sha256::digest(payload).into()
@@ -686,13 +686,27 @@ mod tests {
         assert_eq!(&bytes[HEADER_LEN + 2..], &checksum(b"ab"));
     }
 
+    #[test]
+    fn refuses_an_unrooted_journal_before_applying_any_record() {
+        let mut old = frame(b"payload").unwrap();
+        let length = 7u64.to_le_bytes();
+        let check = Sha256::new()
+            .chain_update(b"vsh-journal-header-v2")
+            .chain_update(length)
+            .finalize();
+        old[8..12].copy_from_slice(&check[..4]);
+        let decoded = decode(&old);
+        assert_eq!(decoded.tail, Tail::Damaged);
+        assert!(decoded.records.is_empty());
+    }
+
     /// The header check is written down here so that a change to it, or to
     /// the tag hashed with it, is a change to this test: the bytes on disk
     /// are a format, and old journals must not be misread.
     #[test]
     fn header_check_is_the_start_of_sha256_over_the_tag_and_the_length() {
         let length_field = 5u64.to_le_bytes();
-        let mut hashed = b"vsh-journal-header-v2".to_vec();
+        let mut hashed = b"vsh-journal-header-v3".to_vec();
         hashed.extend_from_slice(&length_field);
         assert_eq!(header_check(&length_field), Sha256::digest(&hashed)[..4]);
         // Different lengths give different checks, or the check says nothing.
@@ -785,7 +799,7 @@ mod tests {
     #[test]
     fn a_length_beyond_32_bits_is_read_in_full() {
         let len: u64 = (1 << 32) + 2;
-        let mut hashed = b"vsh-journal-header-v2".to_vec();
+        let mut hashed = b"vsh-journal-header-v3".to_vec();
         hashed.extend_from_slice(&len.to_le_bytes());
         let mut bytes = len.to_le_bytes().to_vec();
         bytes.extend_from_slice(&Sha256::digest(&hashed)[..4]);

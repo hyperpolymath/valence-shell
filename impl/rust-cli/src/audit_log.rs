@@ -138,6 +138,10 @@ impl AuditLog {
     /// let log = AuditLog::new(PathBuf::from("/var/log/vsh-audit.log"), None)?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the audit log, by its path; `obliterate` keeps it in the session root, which is hole q, closed by C3 (OD-57)"
+    )]
     pub fn new(log_path: PathBuf, hmac_key: Option<Vec<u8>>) -> Result<Self> {
         // Ensure parent directory exists
         if let Some(parent) = log_path.parent() {
@@ -210,6 +214,10 @@ impl AuditLog {
     /// log.append(&entry)?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the audit log, by its path; `obliterate` keeps it in the session root, which is hole q, closed by C3 (OD-57)"
+    )]
     pub fn append(&self, entry: &AuditEntry) -> Result<()> {
         let mut entry_to_write = entry.clone();
 

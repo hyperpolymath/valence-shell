@@ -64,6 +64,11 @@ libc = "0.2"
 # Safe syscall wrappers (access(2) for the precondition checks)
 nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
 
+# Capability-based filesystem access: every path is resolved beneath an open
+# directory handle, so it cannot name anything outside the session root.
+cap-std = "4.0"
+cap-fs-ext = "4.0"
+
 # Glob pattern matching
 glob = "0.3"
 
@@ -100,6 +105,12 @@ enhanced-repl = []
 # Echidna integration for automated property-based verification
 # Enable with: cargo build --features echidna
 echidna = []
+
+# `clippy.toml` lists the functions that change a file by its path. The lint
+# is denied in the library and the binary (`src/lib.rs`, `src/main.rs`); tests
+# and benchmarks write their fixtures by path.
+[lints.clippy]
+disallowed_methods = "allow"
 
 [profile.release]
 lto = true

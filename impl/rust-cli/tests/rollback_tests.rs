@@ -319,7 +319,10 @@ fn a_redo_that_fails_keeps_its_entry_to_try_again() {
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
     let failed = commands::redo(&mut state, 1, false).unwrap_err();
-    assert!(failed.to_string().contains("could not read"), "{failed}");
+    assert!(
+        failed.to_string().contains("not a regular file"),
+        "{failed}"
+    );
     assert_eq!(state.get_redo_stack().len(), 1);
     assert_eq!(state.get_redo_stack().front().unwrap().id, entry);
     let records = state.history.len();
@@ -824,4 +827,6 @@ fn a_command_that_fails_keeps_the_record_of_its_redirection() {
         [&b"precious"[..]],
         "the truncation of err has no record"
     );
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(fs::read(root.path().join("err")).unwrap(), b"precious");
 }
