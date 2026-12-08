@@ -185,11 +185,13 @@ fn a_redone_rm_keeps_what_the_file_holds_then() {
 #[test]
 fn undo_of_a_removal_with_no_content_fails_and_creates_nothing() {
     let (sandbox, mut state) = sandbox();
-    state.record_operation(Operation::new(
-        OperationType::DeleteFile,
-        "gone".to_string(),
-        None,
-    ));
+    state
+        .record_operation(Operation::new(
+            OperationType::DeleteFile,
+            "gone".to_string(),
+            None,
+        ))
+        .unwrap();
 
     let refused = commands::undo(&mut state, 1, false).unwrap_err();
 

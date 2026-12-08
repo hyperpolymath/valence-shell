@@ -143,7 +143,7 @@ pub fn mkdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     // Record in history
     let op = Operation::new(OperationType::Mkdir, path.to_string(), None);
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     // Output
     println!(
@@ -223,7 +223,7 @@ pub fn rmdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     // Record
     let op = Operation::new(OperationType::Rmdir, path.to_string(), None);
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -292,7 +292,7 @@ pub fn touch(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
 
     let op = Operation::new(OperationType::CreateFile, path.to_string(), None);
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -508,7 +508,7 @@ pub fn rm(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
         }
     };
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -590,7 +590,7 @@ pub fn cp(state: &mut ShellState, src: &str, dst: &str, verbose: bool) -> Result
     let op = Operation::new(OperationType::CopyFile, dst.to_string(), None)
         .with_undo_data(state.rooted(src).into_bytes());
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -675,7 +675,7 @@ pub fn mv(state: &mut ShellState, src: &str, dst: &str, verbose: bool) -> Result
     let combined_path = format!("{}\0{}", src, dst);
     let op = Operation::new(OperationType::Move, combined_path, None);
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -751,7 +751,7 @@ pub fn symlink(state: &mut ShellState, target: &str, link: &str, verbose: bool) 
     let op = Operation::new(OperationType::Symlink, link.to_string(), None)
         .with_undo_data(target.as_bytes().to_vec());
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -804,7 +804,7 @@ pub fn chmod(state: &mut ShellState, mode_str: &str, path: &str, verbose: bool) 
     let op = Operation::new(OperationType::Chmod, path.to_string(), None)
         .with_undo_data(old_mode.to_le_bytes().to_vec());
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {:o} {}",
@@ -946,7 +946,7 @@ pub fn chown(state: &mut ShellState, owner_str: &str, path: &str, verbose: bool)
     let op = Operation::new(OperationType::Chown, path.to_string(), None)
         .with_undo_data(undo_str.into_bytes());
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} {}",
@@ -1105,7 +1105,16 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         // The recorded path beneath the session root. Every change below
         // goes through the handle on the root: a directory in the path that
         // has been replaced by a link out of the root since is refused.
-        let in_root = state.contained_abs(&path)?;
+        // Moves validate their two recorded paths in their own arm. Variable
+        // operations carry a variable name and perform no filesystem mutation.
+        let in_root = if matches!(
+            inverse_type,
+            OperationType::Move | OperationType::SetVariable | OperationType::UnsetVariable
+        ) {
+            std::path::PathBuf::new()
+        } else {
+            state.contained_abs(&path)?
+        };
 
         // Execute inverse operation
         match inverse_type {
@@ -1279,7 +1288,7 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         let undo_id = undo_op.id;
         let orig_id = op.id;
 
-        state.mark_undone(orig_id, undo_id);
+        state.mark_undone(orig_id, undo_id)?;
 
         println!(
             "{} {} {} {} {}",
@@ -1334,189 +1343,239 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
             }
         };
 
-        let path = state.resolve_op_path(&op.path);
-
-        // What a removal or a truncation destroys this time: the content,
-        // and for a removal what the file was. The new record carries it,
-        // so that it can be undone like the first one.
-        let mut kept: Option<(Vec<u8>, Option<crate::state::FileMeta>)> = None;
-
-        // Re-execute the original operation
-        match op.op_type {
-            OperationType::Mkdir => {
-                state
-                    .root_dir()
-                    .create_dir(state.contained_abs(&path)?)
-                    .context_with_cause("Redo mkdir failed")?;
-            }
-            OperationType::Rmdir => {
-                state
-                    .root_dir()
-                    .remove_dir(state.contained_abs(&path)?)
-                    .context_with_cause("Redo rmdir failed")?;
-            }
-            OperationType::CreateFile => {
-                // As `touch` does it: beneath the session root, and only if
-                // nothing has the name. Writing an empty file emptied what
-                // had the name since, through a hard link included.
-                state
-                    .root_dir()
-                    .open_with(
-                        state.contained_abs(&path)?,
-                        cap_std::fs::OpenOptions::new().write(true).create_new(true),
-                    )
-                    .context_with_cause("Redo touch failed")?;
-            }
-            OperationType::DeleteFile => {
-                // As `rm` does it: beneath the session root, and keeping
-                // the content. Without it, `rm f; undo; redo; undo` put an
-                // empty file in place of `f`.
-                let contained = state.contained_abs(&path)?;
-                let named = state
-                    .root_dir()
-                    .symlink_metadata(&contained)
-                    .context("Redo rm failed")?;
-                kept = Some(remove_keeping(state, &contained, &named, "Redo rm")?);
-            }
-            OperationType::WriteFile => {
-                // Would need new content
-                anyhow::bail!("WriteFile redo not yet implemented");
-            }
-            OperationType::FileTruncated => {
-                // Empty the file again, keeping what it holds now, as the
-                // redirection did.
-                let contained = state.contained_abs(&path)?;
-                let content =
-                    crate::redirection::truncate_keeping(state.root_dir(), &contained, &path)
-                        .context("Redo truncate failed")?;
-                kept = Some((content, None));
-            }
-            OperationType::FileAppended => {
-                // Cannot redo append without knowing what was appended
-                anyhow::bail!(
-                    "FileAppended redo not yet implemented (would need appended content)"
-                );
-            }
-            OperationType::CopyFile => {
-                // Redo copy: copy again from src (stored in undo_data) to dst (path)
-                let src = op
-                    .undo_data
-                    .as_ref()
-                    .map(|d| String::from_utf8_lossy(d).to_string())
-                    .context("Missing source path for redo cp")?;
-                // The source is recorded relative to the session root.
-                let src_path = state.resolve_op_path(&src);
-                crate::in_root::copy_into(
-                    &src_path,
-                    state.root_dir(),
-                    &state.contained_abs(&path)?,
-                )
-                .context_with_cause("Redo cp failed")?;
-            }
-            OperationType::Move => {
-                // Redo move: move src -> dst again
-                let parts: Vec<&str> = op.path.splitn(2, '\0').collect();
-                if parts.len() != 2 {
-                    anyhow::bail!("Invalid move operation record for redo");
+        let redone = match redo_change(state, &op) {
+            Ok(redone) => redone,
+            Err(e) => {
+                // Nothing was redone. Keep the entry, so that the redo can
+                // be tried again once the cause is fixed. An entry of a kind
+                // that can never be redone is dropped, or it would block the
+                // ones behind it for the rest of the session.
+                if can_be_redone(op.op_type) {
+                    state.redo_stack.push_front(op);
                 }
-                let src = state.contained_abs(&state.resolve_op_path(parts[0]))?;
-                let dst = state.contained_abs(&state.resolve_op_path(parts[1]))?;
-                state
-                    .root_dir()
-                    .rename(&src, state.root_dir(), &dst)
-                    .context_with_cause("Redo mv failed")?;
+                return Err(e);
             }
-            OperationType::Symlink => {
-                // Redo symlink: create symlink again
-                let target = op
-                    .undo_data
-                    .as_ref()
-                    .map(|d| link_target_from_bytes(d))
-                    .context("Missing symlink target for redo")?;
-                #[cfg(unix)]
-                state
-                    .root_dir()
-                    .symlink_contents(&target, state.contained_abs(&path)?)
-                    .context_with_cause("Redo ln -s failed")?;
-                #[cfg(not(unix))]
-                anyhow::bail!("Symbolic links not supported on this platform");
-            }
-            OperationType::Unlink => {
-                // Redo unlink: remove the symlink again
-                state
-                    .root_dir()
-                    .remove_file(state.contained_abs(&path)?)
-                    .context_with_cause("Redo unlink failed")?;
-            }
-            OperationType::SetVariable => {
-                // Redo set: re-apply the variable value
-                // The undo_data stores the PREVIOUS value, not the new one.
-                // For redo, we need the value that was set, but we don't have it.
-                // Redo of SetVariable is a no-op — variable state has moved on.
-                // This is correct: variable redo is best-effort; filesystem redo is exact.
-                println!(
-                    "{}",
-                    "Variable set cannot be exactly redone (state-dependent)".bright_yellow()
-                );
-            }
-            OperationType::UnsetVariable => {
-                // Redo unset: unset the variable again
-                state.variables.remove(&op.path);
-                state.exported_vars.remove(&op.path);
-            }
-            OperationType::Chmod => {
-                // Redo chmod: cannot exactly redo without storing new mode
-                println!(
-                    "{}",
-                    "chmod cannot be exactly redone (state-dependent)".bright_yellow()
-                );
-            }
-            OperationType::Chown => {
-                // Redo chown: cannot exactly redo without storing new uid:gid
-                println!(
-                    "{}",
-                    "chown cannot be exactly redone (state-dependent)".bright_yellow()
-                );
-            }
-            OperationType::HardwareErase | OperationType::Obliterate => {
-                // Cannot redo - irreversible operations
-                anyhow::bail!(
-                    "{:?} cannot be redone - operation is irreversible",
-                    op.op_type
-                );
-            }
-        }
+        };
 
-        let mut new_op = Operation::new(op.op_type, op.path.clone(), None);
-        if let Some((content, meta)) = kept {
-            new_op.undo_data = Some(content);
-            new_op.undo_meta = meta;
-        } else if matches!(
-            op.op_type,
-            OperationType::CopyFile | OperationType::Symlink | OperationType::Unlink
-        ) {
-            // A copy, a link and the removal of a link are redone from what
-            // the first record carried (the source, the link's target), and
-            // undoing or redoing the new record needs it again. Without it,
-            // `rm link; undo; redo; undo` failed with "Missing symlink
-            // target for undo".
-            new_op.undo_data = op.undo_data.clone();
-            new_op.undo_meta = op.undo_meta;
+        // The change is made, so the entry is used up, whether or not the
+        // record can be saved. Put back, it would be redone a second time.
+        if let Some(record) = redone {
+            record_redo(state, &op, record, verbose)?;
         }
-        let new_id = new_op.id;
-        state.record_redo_operation(new_op);
+    }
 
-        println!(
-            "{} {} {}",
-            format!("[op:{}]", &new_id.to_string()[..8]).bright_black(),
-            "redo".bright_cyan(),
-            op.path
-        );
+    Ok(())
+}
 
-        if verbose {
-            let proof = op.op_type.proof_reference();
-            println!("    {} {}", "Proof:".bright_black(), proof.format_short());
+/// Whether `redo` has a way to do this kind of operation again.
+fn can_be_redone(op_type: OperationType) -> bool {
+    !matches!(
+        op_type,
+        OperationType::WriteFile
+            | OperationType::FileAppended
+            | OperationType::HardwareErase
+            | OperationType::Obliterate
+    )
+}
+
+/// Make the change of one undone operation again, and return the record
+/// that can undo it. On an error nothing has been changed.
+///
+/// Returns `None` when no change is made: `chmod`, `chown` and a variable
+/// assignment keep no record of what they set, so they cannot be redone,
+/// and an `unset` of a variable that is no longer set has nothing to do.
+/// Nothing is recorded for them. A record of a change that was not made
+/// would have no data to reverse it, and `undo` and `rollback` would stop
+/// on it.
+fn redo_change(state: &mut ShellState, op: &Operation) -> Result<Option<Operation>> {
+    let path = state.resolve_op_path(&op.path);
+
+    // What a removal or a truncation destroys this time: the content,
+    // and for a removal what the file was. The new record carries it,
+    // so that it can be undone like the first one.
+    let mut kept: Option<(Vec<u8>, Option<crate::state::FileMeta>)> = None;
+
+    // Re-execute the original operation
+    match op.op_type {
+        OperationType::Mkdir => {
+            state
+                .root_dir()
+                .create_dir(state.contained_abs(&path)?)
+                .context_with_cause("Redo mkdir failed")?;
         }
+        OperationType::Rmdir => {
+            state
+                .root_dir()
+                .remove_dir(state.contained_abs(&path)?)
+                .context_with_cause("Redo rmdir failed")?;
+        }
+        OperationType::CreateFile => {
+            // As `touch` does it: beneath the session root, and only if
+            // nothing has the name. Writing an empty file emptied what
+            // had the name since, through a hard link included.
+            state
+                .root_dir()
+                .open_with(
+                    state.contained_abs(&path)?,
+                    cap_std::fs::OpenOptions::new().write(true).create_new(true),
+                )
+                .context_with_cause("Redo touch failed")?;
+        }
+        OperationType::DeleteFile => {
+            // As `rm` does it: beneath the session root, and keeping
+            // the content. Without it, `rm f; undo; redo; undo` put an
+            // empty file in place of `f`.
+            let contained = state.contained_abs(&path)?;
+            let named = state
+                .root_dir()
+                .symlink_metadata(&contained)
+                .context("Redo rm failed")?;
+            kept = Some(remove_keeping(state, &contained, &named, "Redo rm")?);
+        }
+        OperationType::WriteFile => {
+            // Would need new content
+            anyhow::bail!("WriteFile redo not yet implemented");
+        }
+        OperationType::FileTruncated => {
+            // Empty the file again, keeping what it holds now, as the
+            // redirection did.
+            let contained = state.contained_abs(&path)?;
+            let content = crate::redirection::truncate_keeping(state.root_dir(), &contained, &path)
+                .context("Redo truncate failed")?;
+            kept = Some((content, None));
+        }
+        OperationType::FileAppended => {
+            // Cannot redo append without knowing what was appended
+            anyhow::bail!("FileAppended redo not yet implemented (would need appended content)");
+        }
+        OperationType::CopyFile => {
+            // Redo copy: copy again from src (stored in undo_data) to dst (path)
+            let src = op
+                .undo_data
+                .as_ref()
+                .map(|d| String::from_utf8_lossy(d).to_string())
+                .context("Missing source path for redo cp")?;
+            // The source is recorded relative to the session root.
+            let src_path = state.resolve_op_path(&src);
+            crate::in_root::copy_into(&src_path, state.root_dir(), &state.contained_abs(&path)?)
+                .context_with_cause("Redo cp failed")?;
+        }
+        OperationType::Move => {
+            // Redo move: move src -> dst again
+            let parts: Vec<&str> = op.path.splitn(2, '\0').collect();
+            if parts.len() != 2 {
+                anyhow::bail!("Invalid move operation record for redo");
+            }
+            let src = state.contained_abs(&state.resolve_op_path(parts[0]))?;
+            let dst = state.contained_abs(&state.resolve_op_path(parts[1]))?;
+            state
+                .root_dir()
+                .rename(&src, state.root_dir(), &dst)
+                .context_with_cause("Redo mv failed")?;
+        }
+        OperationType::Symlink => {
+            // Redo symlink: create symlink again
+            let target = op
+                .undo_data
+                .as_ref()
+                .map(|d| link_target_from_bytes(d))
+                .context("Missing symlink target for redo")?;
+            #[cfg(unix)]
+            state
+                .root_dir()
+                .symlink_contents(&target, state.contained_abs(&path)?)
+                .context_with_cause("Redo ln -s failed")?;
+            #[cfg(not(unix))]
+            anyhow::bail!("Symbolic links not supported on this platform");
+        }
+        OperationType::Unlink => {
+            let relative = state.contained_abs(&path)?;
+            let target = state.root_dir().read_link_contents(&relative)?;
+            kept = Some((target.into_os_string().into_encoded_bytes(), None));
+            // Redo unlink: remove the symlink again
+            state
+                .root_dir()
+                .remove_file(state.contained_abs(&path)?)
+                .context_with_cause("Redo unlink failed")?;
+        }
+        OperationType::SetVariable => {
+            // The record keeps the value before the assignment, not the
+            // value assigned, so the assignment cannot be made again.
+            println!(
+                "{}",
+                "Variable set cannot be exactly redone (state-dependent)".bright_yellow()
+            );
+            return Ok(None);
+        }
+        OperationType::UnsetVariable => {
+            let Some(value) = state.variables.get(&op.path) else {
+                return Ok(None);
+            };
+            kept = Some((serde_json::to_vec(&Some(value))?, None));
+            state.variables.remove(&op.path);
+            state.exported_vars.remove(&op.path);
+        }
+        OperationType::Chmod => {
+            // Redo chmod: cannot exactly redo without storing new mode
+            println!(
+                "{}",
+                "chmod cannot be exactly redone (state-dependent)".bright_yellow()
+            );
+            return Ok(None);
+        }
+        OperationType::Chown => {
+            // Redo chown: cannot exactly redo without storing new uid:gid
+            println!(
+                "{}",
+                "chown cannot be exactly redone (state-dependent)".bright_yellow()
+            );
+            return Ok(None);
+        }
+        OperationType::HardwareErase | OperationType::Obliterate => {
+            // Cannot redo - irreversible operations
+            anyhow::bail!(
+                "{:?} cannot be redone - operation is irreversible",
+                op.op_type
+            );
+        }
+    }
+
+    let mut new_op = Operation::new(op.op_type, op.path.clone(), None);
+    if let Some((data, meta)) = kept {
+        new_op.undo_data = Some(data);
+        new_op.undo_meta = meta;
+    } else if matches!(op.op_type, OperationType::CopyFile | OperationType::Symlink) {
+        new_op.undo_data = op.undo_data.clone();
+        new_op.undo_meta = op.undo_meta;
+    }
+    Ok(Some(new_op))
+}
+
+/// Record a redone change, and report it.
+///
+/// # Errors
+///
+/// Returns [`crate::state::NotRecorded`] if the record could not be saved.
+/// The change is made all the same.
+fn record_redo(
+    state: &mut ShellState,
+    op: &Operation,
+    record: Operation,
+    verbose: bool,
+) -> Result<()> {
+    let new_id = record.id;
+    state.record_redo_operation(record)?;
+
+    println!(
+        "{} {} {}",
+        format!("[op:{}]", &new_id.to_string()[..8]).bright_black(),
+        "redo".bright_cyan(),
+        op.path
+    );
+
+    if verbose {
+        let proof = op.op_type.proof_reference();
+        println!("    {} {}", "Proof:".bright_black(), proof.format_short());
     }
 
     Ok(())
@@ -1663,18 +1722,73 @@ pub fn commit_transaction(state: &mut ShellState) -> Result<()> {
     Ok(())
 }
 
-/// Rollback the current transaction, reversing all operations atomically.
+/// Why `op` cannot be reversed, as far as its record alone shows: it has no
+/// inverse, or the data its inverse needs was not recorded.
 ///
-/// Undoes all operations in the active transaction started with [`begin_transaction`].
-/// Operations are reversed in LIFO order. Reports partial failures if any rollback fails.
+/// This does not look at the disk. A reversal can still fail for a reason
+/// only the filesystem knows (a file removed by another program, say);
+/// [`rollback_transaction`] then leaves the transaction open.
+fn rollback_blocker(op: &crate::state::Operation) -> Option<String> {
+    let Some(inverse) = op.op_type.inverse() else {
+        return Some(format!("{} cannot be reversed", op.op_type));
+    };
+    let undo = op.undo_data.as_deref();
+    let blocked = match inverse {
+        OperationType::FileAppended => undo.is_none_or(|data| data.len() < 8),
+        OperationType::Chmod => undo.is_none_or(|data| data.len() < 4),
+        OperationType::Chown => undo.is_none_or(|data| {
+            let text = String::from_utf8_lossy(data);
+            let mut parts = text.splitn(2, ':');
+            let valid = |part: Option<&str>| part.is_some_and(|p| p.parse::<u32>().is_ok());
+            !(valid(parts.next()) && valid(parts.next()))
+        }),
+        OperationType::Symlink => undo.is_none(),
+        OperationType::Move => !op.path.contains('\0'),
+        // Restoring a removed file, or a file's earlier content, needs that
+        // content. Without it the reversal would write an empty file.
+        OperationType::CreateFile | OperationType::WriteFile => undo.is_none(),
+        // Restoring a variable needs its earlier value, in the form the
+        // shell saved it. Anything else would be read as "it was unset".
+        OperationType::SetVariable => undo.is_none_or(|data| {
+            serde_json::from_slice::<Option<crate::state::VariableValue>>(data).is_err()
+        }),
+        _ => false,
+    };
+    blocked.then(|| {
+        format!(
+            "the data needed to reverse this {} was not recorded",
+            op.op_type
+        )
+    })
+}
+
+/// Rollback the current transaction, reversing its operations.
+///
+/// Undoes the operations of the active transaction started with
+/// [`begin_transaction`], newest first. Each operation is marked undone as
+/// soon as it has been reversed, so a later `undo` does not try to reverse
+/// it again and an interrupted rollback can be resumed. Operations already
+/// undone inside the transaction are left alone.
+///
+/// Before anything is reversed, every operation is checked: if one has no
+/// inverse (`obliterate`, for example) or lacks the data its inverse needs,
+/// the rollback is refused and nothing is changed. That check reads only
+/// the operation records, not the disk.
+///
+/// If an earlier change could not be saved, rollback saves it first. If
+/// the state still cannot be written, nothing is reversed: the saved state
+/// is never let fall more than one change behind the disk.
+///
+/// The transaction is closed only when every operation has been reversed.
+/// If a reversal fails on the disk, the transaction stays open: run
+/// `rollback` again once the cause is fixed, or `commit` to keep what
+/// remains.
 ///
 /// # Arguments
 /// * `state` - Mutable shell state for transaction management
 ///
 /// # Errors
-/// Returns error if:
-/// - No active transaction
-/// - Rollback operations fail (reports which operations failed)
+/// Returns error if an operation could not be reversed (reports which).
 ///
 /// # Examples
 /// ```no_run
@@ -1688,20 +1802,113 @@ pub fn commit_transaction(state: &mut ShellState) -> Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
+    // A change may be made on the disk but missing from the saved state:
+    // the last reversal of a rollback that stopped, or the close of one
+    // that finished. Save it before anything else. Reversing more while the
+    // saved state is behind would put it further behind; and a rollback
+    // whose close could not be saved is saved by running it again.
+    match state.save_pending() {
+        Ok(true) => println!(
+            "{}",
+            "Saved the changes that could not be saved before".bright_green()
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!(
+                "{} the saved state is behind the disk, and it still cannot be \
+                 written ({e:#}). Nothing was reversed.",
+                "Rollback refused:".bright_red()
+            );
+            anyhow::bail!(
+                "Transaction rollback refused: the saved state could not be written. \
+                 Nothing was reversed"
+            )
+        }
+    }
+
+    let Some(txn_id) = state.active_transaction.as_ref().map(|txn| txn.id) else {
+        println!("{}", "Nothing to rollback".bright_yellow());
+        return Ok(());
+    };
+
+    // Every operation of the transaction must still be in the history.
+    // The history size limit does not drop the operations of an open
+    // transaction, so this holds for a state this version wrote. It is
+    // checked all the same, for a state that came from somewhere else:
+    // reversing only what is left and then closing the transaction would
+    // leave the missing ones in place behind a transaction recorded as
+    // rolled back.
+    //
+    // The history is indexed once. Looking each operation up by a scan of
+    // the history took time that grew with the square of the transaction,
+    // and an open transaction can now be longer than the history limit.
+    let dropped = state.active_transaction.as_ref().map_or(0, |txn| {
+        let present: std::collections::HashSet<uuid::Uuid> =
+            state.history.iter().map(|op| op.id).collect();
+        txn.operations
+            .iter()
+            .filter(|id| !present.contains(id))
+            .count()
+    });
+    if dropped > 0 {
+        eprintln!(
+            "{} {} of this transaction's operations are no longer in the history, \
+             so it cannot be rolled back. Nothing was changed. Commit to close \
+             the transaction.",
+            "Rollback refused:".bright_red(),
+            dropped
+        );
+        anyhow::bail!(
+            "Transaction rollback refused: {dropped} operations are no longer in the history"
+        )
+    }
+
     let ops: Vec<_> = state
         .current_transaction_ops()
         .iter()
+        .filter(|o| !o.undone)
         .map(|o| (*o).clone())
         .collect();
 
     if ops.is_empty() {
+        // Nothing to reverse, but the transaction must not stay open.
+        close_rolled_back(state)?;
         println!("{}", "Nothing to rollback".bright_yellow());
         return Ok(());
     }
     refuse_held_operations(state, &ops, "rollback", "nothing was rolled back")?;
 
-    // Collect rollback failures
+    // Check first: if any operation is known not to be reversible, refuse
+    // the whole rollback before touching the disk, so a transaction is
+    // never left half rolled back for a reason that was knowable.
+    let blockers: Vec<(&str, String)> = ops
+        .iter()
+        .filter_map(|op| rollback_blocker(op).map(|why| (op.path.as_str(), why)))
+        .collect();
+    if !blockers.is_empty() {
+        eprintln!(
+            "{} {} of {} operations cannot be reversed. Nothing was changed.",
+            "Rollback refused:".bright_red(),
+            blockers.len(),
+            ops.len()
+        );
+        for (path, why) in &blockers {
+            eprintln!("  {} {}: {}", "Blocked:".bright_red(), path, why);
+        }
+        eprintln!("The transaction is still open. Commit to keep its operations.");
+        anyhow::bail!(
+            "Transaction rollback refused: {}/{} operations cannot be reversed",
+            blockers.len(),
+            ops.len()
+        )
+    }
+
+    // The failure that stopped the rollback, if any, and how many
+    // operations were reversed before it.
     let mut failed_rollbacks: Vec<(String, String)> = Vec::new();
+    let mut reversed = 0usize;
+    // Set when a reversal was done on the disk but could not be saved.
+    let mut unsaved = false;
 
     // Undo all operations in reverse order
     for op in ops.iter().rev() {
@@ -1901,18 +2108,59 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                 }
             };
 
-            // Collect failures
-            if let Err(e) = result {
-                failed_rollbacks.push((op.path.clone(), e.to_string()));
+            // Record each reversal as it happens, so the history never
+            // shows a reversed operation as live.
+            match result {
+                Ok(()) => {
+                    unsaved = state.mark_undone(op.id, txn_id).is_err();
+                    reversed += 1;
+                }
+                Err(e) => failed_rollbacks.push((op.path.clone(), e.to_string())),
             }
+        } else {
+            failed_rollbacks.push((
+                op.path.clone(),
+                format!("{} cannot be reversed", op.op_type),
+            ));
+        }
+
+        // Stop at the first failure. Older operations may depend on the one
+        // that could not be reversed (a file renamed, then written to), so
+        // reversing them out of order could put the wrong content in the
+        // wrong place.
+        //
+        // Stop as well when a reversal could not be saved. Going on would
+        // put the saved state further behind the disk with each operation;
+        // stopping keeps it at most one operation behind.
+        if !failed_rollbacks.is_empty() || unsaved {
+            break;
         }
     }
 
-    // Clear the transaction
-    state.active_transaction = None;
+    if unsaved {
+        eprintln!(
+            "{} {} of {} operations were reversed, but the saved state could not be \
+             written, so the last reversal is not recorded in it.",
+            "Rollback stopped:".bright_red(),
+            reversed,
+            ops.len()
+        );
+        eprintln!(
+            "The transaction is still open. Fix the cause and run rollback again before \
+             closing the shell: the next write that succeeds saves the whole state."
+        );
+        anyhow::bail!(
+            "Transaction rollback stopped: the saved state could not be written \
+             after {} of {} operations were reversed",
+            reversed,
+            ops.len()
+        )
+    }
 
     // Report results
     if failed_rollbacks.is_empty() {
+        // Everything is reversed: close the transaction as rolled back.
+        close_rolled_back(state)?;
         println!(
             "{} {} operations",
             "Transaction rolled back:".bright_green(),
@@ -1920,24 +2168,47 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
         );
         Ok(())
     } else {
-        let succeeded = ops.len() - failed_rollbacks.len();
         eprintln!(
-            "{} {} succeeded, {} failed",
+            "{} {} reversed, {} failed, {} not attempted",
             "Partial rollback:".bright_yellow(),
-            succeeded,
-            failed_rollbacks.len()
+            reversed,
+            failed_rollbacks.len(),
+            ops.len() - reversed - failed_rollbacks.len()
         );
 
         for (path, err) in &failed_rollbacks {
             eprintln!("  {} {}: {}", "Failed:".bright_red(), path, err);
         }
+        eprintln!(
+            "The transaction is still open. Run rollback again once the cause is fixed, \
+             or commit to keep the remaining operations."
+        );
 
         anyhow::bail!(
-            "Transaction rollback incomplete: {}/{} operations failed",
-            failed_rollbacks.len(),
+            "Transaction rollback incomplete: {} of {} operations reversed",
+            reversed,
             ops.len()
         )
     }
+}
+
+/// Close the open transaction as rolled back, and report it if that could
+/// not be saved.
+fn close_rolled_back(state: &mut ShellState) -> Result<()> {
+    state.abort_transaction();
+    if state.is_saved() {
+        return Ok(());
+    }
+    eprintln!(
+        "{} every operation was reversed and the transaction is closed, but the \
+         saved state could not be written.",
+        "Rollback not saved:".bright_red()
+    );
+    eprintln!(
+        "The next write that succeeds saves the whole state. If the shell is closed \
+         before that, the transaction will be shown as open when it starts again."
+    );
+    anyhow::bail!("Transaction rolled back, but the saved state could not be written")
 }
 
 /// Display the operation dependency graph (DAG).
@@ -2441,7 +2712,7 @@ pub fn hardware_erase(state: &mut ShellState, device: &str, method: Option<&str>
         None, // Not part of a transaction
     );
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} (method: {}, type: {:?})",

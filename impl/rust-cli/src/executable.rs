@@ -532,7 +532,7 @@ impl Command {
                     state.set_cwd(&previous)?;
                     return Err(e.into());
                 }
-                state.previous_dir = Some(previous);
+                state.set_previous_dir(previous);
 
                 Ok(ExecutionResult::Success)
             }

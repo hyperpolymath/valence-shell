@@ -93,6 +93,41 @@ pub fn read_to_end(path: &Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Read the entire contents of the regular file at `path`, as
+/// [`read_to_end`] does, and refuse anything else without waiting.
+///
+/// Opening a FIFO for reading waits until a writer opens it. The path is
+/// opened non-blocking, and the type of what was opened is checked before
+/// anything is read: anything but a regular file is an
+/// [`io::ErrorKind::InvalidInput`] error.
+#[cfg(unix)]
+pub fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |flags: i32| {
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | flags)
+            .open(path)
+    };
+    #[cfg(target_os = "linux")]
+    let opened = match open(libc::O_NOATIME) {
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => open(0),
+        other => other,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let opened = open(0);
+    let mut file = opened?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Read the entire contents of `path` into a `String`, suppressing the
 /// atime update where the kernel allows it.
 ///
