@@ -37,6 +37,7 @@ pub struct SessionState {
     _root_handle: File,
     root_identity: Identity,
     protected: Identity,
+    private_root: Identity,
     ancestors: HashSet<Identity>,
     root_inside_state: bool,
     #[cfg(unix)]
@@ -137,16 +138,19 @@ impl SessionState {
         }
         directory_handle.sync_all()?;
         let protected = identity(&application_handle.metadata()?);
+        let private_root = identity(&directory_handle.metadata()?);
         let mut ancestors = HashSet::new();
         for path in directory.ancestors() {
             ancestors.insert(identity(&fs::metadata(path)?));
         }
-        let root_inside_state = root
-            .ancestors()
-            .map(fs::metadata)
-            .collect::<io::Result<Vec<_>>>()?
-            .iter()
-            .any(|meta| identity(meta) == protected);
+        let root_inside_state = root_identity == protected
+            || root_identity == private_root
+            || root
+                .ancestors()
+                .map(fs::metadata)
+                .collect::<io::Result<Vec<_>>>()?
+                .iter()
+                .any(|meta| identity(meta) == protected);
         Ok(Self {
             directory,
             directory_handle,
@@ -154,6 +158,7 @@ impl SessionState {
             _root_handle: root_handle,
             root_identity,
             protected,
+            private_root,
             ancestors,
             root_inside_state,
             _lock: lock,
@@ -262,7 +267,7 @@ impl SessionState {
                 Ok(next) => {
                     let next = File::from(next);
                     let meta = next.metadata()?;
-                    if identity(&meta) == self.protected {
+                    if identity(&meta) == self.protected || identity(&meta) == self.private_root {
                         bail!("shell state directory and its contents are protected");
                     }
                     directory = next;
@@ -291,6 +296,12 @@ impl SessionState {
             }
         }
         let mut directory = File::from(root.as_fd().try_clone_to_owned()?);
+        // This walk only needs identity and further relative opens. Linux's
+        // path-only handles avoid opening every ancestor for directory reads.
+        #[cfg(target_os = "linux")]
+        let access = OFlag::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        let access = OFlag::O_RDONLY;
         if names.is_empty() {
             if self.ancestors.contains(&identity(&directory.metadata()?)) {
                 bail!("shell state and its ancestors are protected");
@@ -302,7 +313,7 @@ impl SessionState {
             match openat(
                 &directory,
                 *name,
-                OFlag::O_RDONLY
+                access
                     | OFlag::O_DIRECTORY
                     | OFlag::O_NOFOLLOW
                     | OFlag::O_CLOEXEC
@@ -312,7 +323,10 @@ impl SessionState {
                 Ok(fd) => {
                     let next = File::from(fd);
                     let target = identity(&next.metadata()?);
-                    if target == self.protected || (last && self.ancestors.contains(&target)) {
+                    if target == self.protected
+                        || target == self.private_root
+                        || (last && self.ancestors.contains(&target))
+                    {
                         bail!("shell state and its ancestors are protected");
                     }
                     directory = next;
