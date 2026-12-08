@@ -106,6 +106,12 @@ enhanced-repl = []
 # Enable with: cargo build --features echidna
 echidna = []
 
+# `clippy.toml` lists the functions that change a file by its path. The lint
+# is denied in the library and the binary (`src/lib.rs`, `src/main.rs`); tests
+# and benchmarks write their fixtures by path.
+[lints.clippy]
+disallowed_methods = "allow"
+
 [profile.release]
 lto = true
 codegen-units = 1

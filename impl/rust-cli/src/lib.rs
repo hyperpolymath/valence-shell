@@ -9,6 +9,11 @@
 //!
 //! The main binary (main.rs) provides the CLI interface.
 
+// No file is changed by its path outside the places that say why: a path
+// can lead out of the session root (see `clippy.toml`). The unit tests write
+// their fixtures by path.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 pub mod arith;
 pub mod audit_log;
 pub mod commands;
