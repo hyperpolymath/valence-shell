@@ -177,111 +177,114 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-    fn setup() -> (tempfile::TempDir, PathBuf, Dir) {
-        let temp = tempfile::TempDir::new().unwrap();
+    fn setup() -> Result<(tempfile::TempDir, PathBuf, Dir)> {
+        let temp = tempfile::TempDir::new()?;
         let root = temp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(temp.path().join("outside")).unwrap();
-        let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
-        (temp, root, dir)
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(temp.path().join("outside"))?;
+        let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        Ok((temp, root, dir))
     }
 
-    fn mode_of(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().mode() & 0o7777
+    fn mode_of(path: &Path) -> Result<u32> {
+        Ok(std::fs::metadata(path)?.mode() & 0o7777)
     }
 
     #[test]
-    fn a_link_inside_the_root_is_followed_to_its_file() {
-        let (_temp, root, dir) = setup();
-        std::fs::write(root.join("f"), "F").unwrap();
-        std::fs::set_permissions(root.join("f"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        symlink("f", root.join("l")).unwrap();
-        let file = Resolved::open(&dir, Path::new("l")).unwrap();
+    fn a_link_inside_the_root_is_followed_to_its_file() -> Result<()> {
+        let (_temp, root, dir) = setup()?;
+        std::fs::write(root.join("f"), "F")?;
+        std::fs::set_permissions(root.join("f"), std::fs::Permissions::from_mode(0o644))?;
+        symlink("f", root.join("l"))?;
+        let file = Resolved::open(&dir, Path::new("l"))?;
         assert_eq!(
             file.mode() & 0o7777,
             0o644,
             "the file's mode, not the link's"
         );
-        file.set_mode(0o600).unwrap();
-        assert_eq!(mode_of(&root.join("f")), 0o600);
+        file.set_mode(0o600)?;
+        assert_eq!(mode_of(&root.join("f"))?, 0o600);
+        Ok(())
     }
 
     #[test]
-    fn a_file_with_mode_000_can_be_given_a_mode() {
-        let (_temp, root, dir) = setup();
-        std::fs::write(root.join("f"), "F").unwrap();
-        std::fs::set_permissions(root.join("f"), std::fs::Permissions::from_mode(0o000)).unwrap();
-        Resolved::open(&dir, Path::new("f"))
-            .unwrap()
-            .set_mode(0o644)
-            .unwrap();
-        assert_eq!(mode_of(&root.join("f")), 0o644);
+    fn a_file_with_mode_000_can_be_given_a_mode() -> Result<()> {
+        let (_temp, root, dir) = setup()?;
+        std::fs::write(root.join("f"), "F")?;
+        std::fs::set_permissions(root.join("f"), std::fs::Permissions::from_mode(0o000))?;
+        Resolved::open(&dir, Path::new("f"))?.set_mode(0o644)?;
+        assert_eq!(mode_of(&root.join("f"))?, 0o644);
+        Ok(())
     }
 
     #[test]
-    fn the_root_itself_can_be_given_a_mode() {
-        let (_temp, root, dir) = setup();
-        Resolved::open(&dir, Path::new("."))
-            .unwrap()
-            .set_mode(0o750)
-            .unwrap();
-        assert_eq!(mode_of(&root), 0o750);
+    fn the_root_itself_can_be_given_a_mode() -> Result<()> {
+        let (_temp, root, dir) = setup()?;
+        Resolved::open(&dir, Path::new("."))?.set_mode(0o750)?;
+        assert_eq!(mode_of(&root)?, 0o750);
+        Ok(())
     }
 
     #[test]
-    fn links_out_of_the_root_are_refused() {
-        let (temp, root, dir) = setup();
+    fn links_out_of_the_root_are_refused() -> Result<()> {
+        let (temp, root, dir) = setup()?;
         let outside = temp.path().join("outside");
-        std::fs::write(outside.join("v"), "V").unwrap();
-        symlink(outside.join("v"), root.join("absolute")).unwrap();
-        symlink("../outside/v", root.join("relative")).unwrap();
-        symlink(&outside, root.join("dir")).unwrap();
+        std::fs::write(outside.join("v"), "V")?;
+        symlink(outside.join("v"), root.join("absolute"))?;
+        symlink("../outside/v", root.join("relative"))?;
+        symlink(&outside, root.join("dir"))?;
         for path in ["absolute", "relative", "dir/v"] {
             assert!(
                 Resolved::open(&dir, Path::new(path)).is_err(),
                 "{path} should be refused"
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn a_file_with_another_name_is_refused_and_a_directory_is_not() {
-        let (_temp, root, dir) = setup();
-        std::fs::write(root.join("f"), "F").unwrap();
-        std::fs::hard_link(root.join("f"), root.join("g")).unwrap();
-        std::fs::create_dir(root.join("d")).unwrap();
-        std::fs::create_dir(root.join("d/sub")).unwrap();
-        let refused = Resolved::open(&dir, Path::new("f")).err().unwrap();
+    fn a_file_with_another_name_is_refused_and_a_directory_is_not() -> Result<()> {
+        let (_temp, root, dir) = setup()?;
+        std::fs::write(root.join("f"), "F")?;
+        std::fs::hard_link(root.join("f"), root.join("g"))?;
+        std::fs::create_dir(root.join("d"))?;
+        std::fs::create_dir(root.join("d/sub"))?;
+        let refused = Resolved::open(&dir, Path::new("f"))
+            .err()
+            .context("expected the hard-linked file to be refused")?;
         assert!(refused.to_string().contains("2 hard links"), "{refused}");
         assert!(Resolved::open(&dir, Path::new("d")).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn a_copy_is_made_beneath_the_root_with_the_source_mode() {
-        let (temp, root, dir) = setup();
+    fn a_copy_is_made_beneath_the_root_with_the_source_mode() -> Result<()> {
+        let (temp, root, dir) = setup()?;
         let source = temp.path().join("outside/source");
-        std::fs::write(&source, "CONTENT").unwrap();
-        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(copy_into(&source, &dir, Path::new("copy")).unwrap(), 7);
-        assert_eq!(std::fs::read(root.join("copy")).unwrap(), b"CONTENT");
-        assert_eq!(mode_of(&root.join("copy")), 0o640);
+        std::fs::write(&source, "CONTENT")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640))?;
+        assert_eq!(copy_into(&source, &dir, Path::new("copy"))?, 7);
+        assert_eq!(std::fs::read(root.join("copy"))?, b"CONTENT");
+        assert_eq!(mode_of(&root.join("copy"))?, 0o640);
+        Ok(())
     }
 
     #[test]
-    fn a_copy_does_not_replace_or_go_through_a_name() {
-        let (temp, root, dir) = setup();
+    fn a_copy_does_not_replace_or_go_through_a_name() -> Result<()> {
+        let (temp, root, dir) = setup()?;
         let source = temp.path().join("outside/source");
-        std::fs::write(&source, "NEW").unwrap();
-        std::fs::write(root.join("taken"), "OLD").unwrap();
-        symlink(temp.path().join("outside/made"), root.join("dangling")).unwrap();
-        symlink(temp.path().join("outside"), root.join("lp")).unwrap();
+        std::fs::write(&source, "NEW")?;
+        std::fs::write(root.join("taken"), "OLD")?;
+        symlink(temp.path().join("outside/made"), root.join("dangling"))?;
+        symlink(temp.path().join("outside"), root.join("lp"))?;
         for dest in ["taken", "dangling", "lp/made"] {
             assert!(
                 copy_into(&source, &dir, Path::new(dest)).is_err(),
                 "{dest} should be refused"
             );
         }
-        assert_eq!(std::fs::read(root.join("taken")).unwrap(), b"OLD");
+        assert_eq!(std::fs::read(root.join("taken"))?, b"OLD");
         assert!(!temp.path().join("outside/made").exists());
+        Ok(())
     }
 }
