@@ -192,6 +192,20 @@ impl SessionState {
         if self.root_inside_state {
             bail!("the private shell state namespace is protected");
         }
+        // Some Unix canonicalization implementations open the final entry.
+        // Refuse special files before that operation can wait on a FIFO.
+        if let Ok(meta) = root.metadata(relative) {
+            if !meta.is_file() && !meta.is_dir() {
+                bail!("state protection refuses a non-regular filesystem entry");
+            }
+            let target = Identity {
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            if self.ancestors.contains(&target) {
+                bail!("shell state and its ancestors are protected");
+            }
+        }
         let mut existing = relative;
         let resolved = loop {
             match root.canonicalize(existing) {
@@ -216,15 +230,6 @@ impl SessionState {
                 Err(error) => return Err(error.into()),
             }
         };
-        if let Ok(meta) = root.metadata(relative) {
-            let target = Identity {
-                device: meta.dev(),
-                inode: meta.ino(),
-            };
-            if self.ancestors.contains(&target) {
-                bail!("shell state and its ancestors are protected");
-            }
-        }
         // Walk the canonical path once through directory handles. Reopening
         // every prefix from the root made a depth-d check quadratic in d.
         use nix::fcntl::{openat, OFlag};
@@ -241,7 +246,11 @@ impl SessionState {
             match openat(
                 &directory,
                 component.as_os_str(),
-                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                OFlag::O_RDONLY
+                    | OFlag::O_DIRECTORY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NONBLOCK,
                 Mode::empty(),
             ) {
                 Ok(next) => {
