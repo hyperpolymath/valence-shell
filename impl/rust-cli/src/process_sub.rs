@@ -136,6 +136,10 @@ impl ProcessSubstitution {
     }
 
     /// A FIFO under `/tmp`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the shell's own FIFO under /tmp, outside the session root, named with a random UUID"
+    )]
     fn create_fifo(sub_type: ProcessSubType, cmd: String, state: &mut ShellState) -> Result<Self> {
         // Generate globally-unique FIFO path:
         //   /tmp/vsh-fifo-<pid>-<counter>-<uuidv4>
@@ -249,6 +253,10 @@ impl ProcessSubstitution {
     /// reader gets end of file. A FIFO child that nothing opened is still
     /// blocked in its `open(2)`, so the shell opens the end it waits for,
     /// without blocking, and closes it at once.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "removes the shell's own FIFO under /tmp, outside the session root"
+    )]
     pub fn try_finish(&mut self) -> Result<bool> {
         self.hand_over();
         if let Some(child) = self.child_process.as_mut() {
@@ -332,6 +340,10 @@ impl ProcessSubstitution {
     /// has opened and removed the FIFO; the caller tries again on its next
     /// turn.
     #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "opens the write end of the shell's own FIFO under /tmp; it creates and changes nothing"
+    )]
     fn release_waiting_child(&self) {
         use std::os::unix::fs::OpenOptionsExt;
         let mut options = std::fs::OpenOptions::new();
@@ -396,6 +408,10 @@ fn ended_by_sigpipe(_status: &std::process::ExitStatus) -> bool {
 /// Safety net: end the child and remove a FIFO if cleanup() was never called.
 /// A pipe end closes with the value.
 impl Drop for ProcessSubstitution {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "removes the shell's own FIFO under /tmp, outside the session root"
+    )]
     fn drop(&mut self) {
         if !self.owned {
             return;

@@ -11,20 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
-=== Fixed — 2026-12-07 (a command does not wait for its substitutions; nested `${}`)
+=== Fixed — 2026-12-08 (changes that went around the handle on the session root)
 
-- A command does not wait for a process substitution it never reads:
-  `echo <(sleep 5)` and `/bin/true <(sleep 5)` return at once, as in bash.
-  The substitution goes to the job table, which settles it at later safe
-  points without blocking. Before, the shell waited for `sleep` to end.
-- A `${...}` inside another ends at its own `}`: `${O:-${I}}` gives the
-  value of `I`, where it gave that value followed by a stray `}`. Only `${`
-  nests, as in bash, so `${O:-a{b}c}` gives `a{bc}`. The three places that
-  read a `${...}` reference now share one reader, so they agree on where it
-  ends.
-- The library's unit tests compile again on main. Two changes merged one
-  after the other (#258, then #257) left two copies of two test helpers in
-  `process_sub.rs` and a test calling a function #257 had removed.
+- `rmdir`, `cp`, `ln -s`, `chmod` and `chown`, and `undo`, `redo` and
+  `rollback`, change files through the handle on the session root, as the
+  other commands do since #232. Each of them followed a link out of the
+  root and changed what was there (holes r to w in
+  `impl/rust-cli/tests/regressions_parsed_path.rs`). See
+  `docs/audits/2026-12-08-handle-escapes.adoc`.
+- `chmod` and `chown` refuse a file, other than a directory, that has
+  another name. Through a hard link they changed a file outside the root
+  (hole x).
+- `chmod` and `chown` through a link inside the root read the mode and the
+  owner of the file the link names. They read the link's own, so
+  `chmod u+x l` made the file world-writable, and undo did not give the
+  file its own mode or owner back.
+- `redo` of `touch` and of `cp` refuses when something has taken the name
+  since the undo. It emptied or replaced that file.
+- A clippy rule (`impl/rust-cli/clippy.toml`) fails the build when the shell
+  changes a file by its path outside the functions that say why.
 
 === Fixed — 2026-12-07 (process substitution leaves nothing behind, #245)
 
@@ -162,6 +167,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps a high-water mark. A `Meter` refuses the charge that would pass its
   limit. Glob expansion is the first user; operation-history retention (#190)
   is the intended second. The grade laws are property-tested, not proved.
+
+=== Changed — 2026-11-17 (A2ML descriptiles moved into the repo deed)
+
+- The retired `.machine_readable/6a2/` A2ML files (STATE, META, ECOSYSTEM,
+  AGENTIC, NEUROSYM, PLAYBOOK, the directory manifest, the anchor and the
+  directory README) are archived verbatim under `archive/a2ml-v1/` with their
+  history. `valence-shell_chora.deed`, a `repo-deed` that passes the standards
+  `deed_lint`, carries the fields that have a mapping row and keeps most of
+  the others as comments. The rest is kept only in the archive, among it the
+  STATE journal and status blocks and the directory manifest and README
+  (ledger rows S-6 to S-9, G-1, R-1). Every field's disposition,
+  including the items that need owner input, is in
+  `archive/a2ml-v1/MIGRATION-LEDGER.adoc`.
+  Addresses Hypatia SD004 and SD007. The last SD007 line, an owner-policy
+  row of `.claude/CLAUDE.md`, now points at the deed (ledger row U-2,
+  resolved 2026-11-17).
 
 === Changed — 2026-11-01 (assurance-boundary re-audit)
 

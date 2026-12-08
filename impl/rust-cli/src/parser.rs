@@ -2399,17 +2399,11 @@ fn apply_expansion(expansion: &ParameterExpansion, state: &crate::state::ShellSt
             // Semantic assignment requires threading mutable state (and error
             // propagation) through the expansion API; tracked by #189. Until
             // that seam is redesigned this returns the default value only.
-            if is_unset || (*check_null && is_null) {
+            match var_value {
+                Some(v) if !(*check_null && is_null) => v.to_string(),
                 // Note: In bash, this would also assign to VAR.
                 // Requires signature change: &mut ShellState
-                expand_variables(value, state)
-            } else {
-                // var_value is Some by construction here: the surrounding
-                // `if is_unset || ...` branch is the unset/null path; this
-                // else branch only fires when var_value is Some.
-                var_value
-                    .expect("var_value is Some when !is_unset (checked above)")
-                    .to_string()
+                _ => expand_variables(value, state),
             }
         }
 
@@ -2427,18 +2421,14 @@ fn apply_expansion(expansion: &ParameterExpansion, state: &crate::state::ShellSt
             check_null,
         } => {
             // ${VAR:?message} or ${VAR?message}
-            if is_unset || (*check_null && is_null) {
-                let error_msg = message.as_deref().unwrap_or("parameter null or not set");
-                eprintln!("vsh: {}: {}", expansion.var_name, error_msg);
-                // Return empty string (bash exits non-interactively, but we continue)
-                String::new()
-            } else {
-                // var_value is Some by construction here: the surrounding
-                // `if is_unset || ...` branch is the unset/null path; this
-                // else branch only fires when var_value is Some.
-                var_value
-                    .expect("var_value is Some when !is_unset (checked above)")
-                    .to_string()
+            match var_value {
+                Some(v) if !(*check_null && is_null) => v.to_string(),
+                _ => {
+                    let error_msg = message.as_deref().unwrap_or("parameter null or not set");
+                    eprintln!("vsh: {}: {}", expansion.var_name, error_msg);
+                    // Return empty string (bash exits non-interactively, but we continue)
+                    String::new()
+                }
             }
         }
 
@@ -2482,22 +2472,34 @@ fn apply_substring(value: &str, offset: i32, length: Option<usize>) -> String {
 /// Expands an unquoted leading `~` in a word:
 ///
 /// - `~` or `~/path`  → `$HOME` / `$HOME/path`
-/// - `~+` or `~+/...` → `$PWD` / `$PWD/...`
-/// - `~-` or `~-/...` → `$OLDPWD` / `$OLDPWD/...`
+/// - `~+` or `~+/...` → the working directory
+/// - `~-` or `~-/...` → the directory the shell was in before the last `cd`
+///
+/// The working directory and the one before it are the shell's own. The
+/// process's `PWD` and `OLDPWD` are what the shell was started with, and `cd`
+/// does not change them, so reading them gave stale answers: after
+/// `cd sub`, `cd ~-` went wherever the shell's parent had last been. Before
+/// the first `cd` there is no previous directory of the shell's own, and
+/// `~-` falls back to the `OLDPWD` it was started with.
 ///
 /// `~user` is not yet supported (requires getpwnam). An escaped `\~`
 /// (produced by `quoted_word_to_string` for quoted `~`) stays literal.
-pub(crate) fn expand_tilde(input: &str) -> String {
+///
+/// Returns the text the tilde stands for, and the rest of the word. The
+/// first is a directory name and is used as it is; only the second is read
+/// for variables. When the word starts with no tilde that expands, the
+/// first is empty and the second is the whole word.
+pub(crate) fn expand_tilde<'a>(
+    input: &'a str,
+    state: &crate::state::ShellState,
+) -> (String, &'a str) {
     // An escaped tilde `\~` means the tilde was inside quotes — leave it.
     if let Some(stripped) = input.strip_prefix("\\~") {
-        let mut s = String::with_capacity(input.len());
-        s.push('~');
-        s.push_str(stripped);
-        return s;
+        return ("~".to_string(), stripped);
     }
 
     if !input.starts_with('~') {
-        return input.to_string();
+        return (String::new(), input);
     }
 
     // After the `~`, the "prefix" extends until the first `/` or end-of-string.
@@ -2509,17 +2511,21 @@ pub(crate) fn expand_tilde(input: &str) -> String {
 
     let replacement = match prefix {
         "" => std::env::var("HOME").ok(),
-        "+" => std::env::var("PWD").ok(),
-        "-" => std::env::var("OLDPWD").ok(),
+        "+" => Some(state.cwd().to_string_lossy().into_owned()),
+        "-" => state
+            .previous_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .or_else(|| std::env::var("OLDPWD").ok()),
         _ => {
             // ~user — not implemented yet; leave the tilde literal.
-            return input.to_string();
+            return (String::new(), input);
         }
     };
 
     match replacement {
-        Some(home) => format!("{}{}", home, suffix),
-        None => input.to_string(),
+        Some(directory) => (directory, suffix),
+        None => (String::new(), input),
     }
 }
 
@@ -2528,9 +2534,13 @@ pub fn expand_variables(input: &str, state: &crate::state::ShellState) -> String
     // and only at the start of a word (the word has already been split by
     // the tokeniser). An escaped `\~` (produced by quoted_word_to_string
     // for `'~'` or `"~"`) is left literal.
-    let input = expand_tilde(input);
+    //
+    // The directory a tilde stands for is taken as it is. Only the rest of
+    // the word is read for `$`: a working directory named `cash$NAME`
+    // must not become `cashvalue`.
+    let (directory, input) = expand_tilde(input, state);
 
-    let mut result = String::new();
+    let mut result = directory;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -3031,9 +3041,9 @@ fn parse_if_command(input: &str) -> Result<Command> {
                 // earlier ("elif", "after_then") arm set pending_condition
                 // to Some. The match is exhaustive over (keyword, state)
                 // shapes, so this take() is provably Some by construction.
-                let elif_cond = pending_condition
-                    .take()
-                    .expect("pending_condition: Some by state-machine invariant in after_elif");
+                let elif_cond = pending_condition.take().ok_or_else(|| {
+                    anyhow::anyhow!("parse error: `then` after `elif` with no pending condition")
+                })?;
                 let body_str = content.trim().trim_end_matches(';').trim();
                 let elif_body = if !body_str.is_empty() {
                     parse_command_block(body_str)?
