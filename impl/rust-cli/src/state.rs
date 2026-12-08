@@ -482,9 +482,9 @@ impl ShellState {
 
     /// Create new shell state with given root.
     ///
-    /// State is kept in `<root>/.vsh_state.journal`. A `.vsh_state.json`
-    /// written by an earlier version is read once, converted, and renamed
-    /// to `.vsh_state.json.migrated`.
+    /// State is kept in the private XDG namespace selected by `SessionState`.
+    /// Legacy root-relative JSON history is copied and synced before its
+    /// source is archived into that namespace. In-root journals are refused.
     ///
     /// # Errors
     ///

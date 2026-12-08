@@ -192,6 +192,9 @@ impl SessionState {
         if self.root_inside_state {
             bail!("the private shell state namespace is protected");
         }
+        if self.protect_without_symlinks(root, relative)? {
+            return Ok(());
+        }
         // Some Unix canonicalization implementations open the final entry.
         // Refuse special files before that operation can wait on a FIFO.
         if let Ok(meta) = root.metadata(relative) {
@@ -204,6 +207,9 @@ impl SessionState {
             };
             if self.ancestors.contains(&target) {
                 bail!("shell state and its ancestors are protected");
+            }
+            if meta.is_file() && meta.nlink() > 1 && self.contains_private_file(target)? {
+                bail!("a hard-link alias of private shell state is protected");
             }
         }
         let mut existing = relative;
@@ -266,6 +272,110 @@ impl SessionState {
             }
         }
         Ok(())
+    }
+
+    /// The ordinary path needs one no-follow directory walk. Resolve through
+    /// the root capability only when a symbolic link actually occurs.
+    #[cfg(unix)]
+    fn protect_without_symlinks(&self, root: &Dir, relative: &Path) -> Result<bool> {
+        use nix::fcntl::{openat, AtFlags, OFlag};
+        use nix::sys::stat::{fstatat, Mode, SFlag};
+        use std::os::fd::AsFd;
+        use std::path::Component;
+        let mut names = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(name) => names.push(name),
+                Component::CurDir => (),
+                _ => bail!("state protection requires a root-relative normalized path"),
+            }
+        }
+        let mut directory = File::from(root.as_fd().try_clone_to_owned()?);
+        if names.is_empty() {
+            if self.ancestors.contains(&identity(&directory.metadata()?)) {
+                bail!("shell state and its ancestors are protected");
+            }
+            return Ok(true);
+        }
+        for (index, name) in names.iter().enumerate() {
+            let last = index + 1 == names.len();
+            match openat(
+                &directory,
+                *name,
+                OFlag::O_RDONLY
+                    | OFlag::O_DIRECTORY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let next = File::from(fd);
+                    let target = identity(&next.metadata()?);
+                    if target == self.protected || (last && self.ancestors.contains(&target)) {
+                        bail!("shell state and its ancestors are protected");
+                    }
+                    directory = next;
+                }
+                Err(nix::errno::Errno::ENOENT) => return Ok(true),
+                Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
+                    let stat = fstatat(&directory, *name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+                    let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+                    if kind == SFlag::S_IFLNK {
+                        return Ok(false);
+                    }
+                    if last && kind == SFlag::S_IFREG {
+                        if stat.st_nlink > 1 {
+                            let file = File::from(openat(
+                                &directory,
+                                *name,
+                                OFlag::O_RDONLY
+                                    | OFlag::O_NOFOLLOW
+                                    | OFlag::O_CLOEXEC
+                                    | OFlag::O_NONBLOCK,
+                                Mode::empty(),
+                            )?);
+                            if self.contains_private_file(identity(&file.metadata()?))? {
+                                bail!("a hard-link alias of private shell state is protected");
+                            }
+                        }
+                        return Ok(true);
+                    }
+                    bail!("state protection refuses a non-regular filesystem entry");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(unix)]
+    fn contains_private_file(&self, target: Identity) -> Result<bool> {
+        use cap_fs_ext::MetadataExt;
+        let application = Dir::from_std_file(self._application_handle.try_clone()?);
+        let mut pending = vec![PathBuf::from(".")];
+        while let Some(path) = pending.pop() {
+            let directory = application.open_dir(&path)?;
+            for entry in directory.entries()? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                let meta = entry.metadata()?;
+                if (Identity {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                }) == target
+                {
+                    return Ok(true);
+                }
+                if kind.is_dir() {
+                    pending.push(path.join(entry.file_name()));
+                }
+            }
+        }
+        Ok(false)
     }
 
     #[cfg(not(unix))]

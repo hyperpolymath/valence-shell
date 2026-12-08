@@ -1672,10 +1672,10 @@ copy refuses irreversible deletion and preserves the evidence for C5.
 
 Local Debian validation: the complete Rust regression run passed, including
 the simulated and physical journal crash matrices. All 12 ignored stress
-cases passed under the existing thresholds, serially, in 61.63 seconds with
+cases passed under the existing thresholds, serially, in 75.59 seconds with
 both roots and private state on tmpfs. Separate disk-backed tests passed for
 owner modes, two independent processes contending across state namespaces,
-root replacement, aliases, undo/redo protection and recovery-copy scrubbing.
+root replacement, aliases, undo/redo protection and recovery-copy scrubbing. A separate hard-link control checks that a private journal alias, including an indirect symlink, is refused without changing its bytes.
 A failure-injection test verifies that a second attempt syncs directories
 left behind by a failed parent sync. Clippy passes for all targets and all
 features with warnings denied. Hosted CI and independent review remain

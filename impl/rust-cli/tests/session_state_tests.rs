@@ -50,6 +50,35 @@ fn journal_and_audit_are_private_and_outside_the_command_root() -> anyhow::Resul
 }
 
 #[test]
+fn hard_link_aliases_of_private_history_cannot_be_mutated() -> anyhow::Result<()> {
+    let bootstrap_root = tempfile::tempdir()?;
+    let bootstrap = open(bootstrap_root.path())?;
+    let directory = SessionState::directory_for(bootstrap_root.path())?;
+    let state_base = directory
+        .parent()
+        .and_then(Path::parent)
+        .context("state base missing")?;
+    // Keep both names on the same filesystem, even when TMPDIR is tmpfs.
+    let root = tempfile::tempdir_in(state_base)?;
+    drop(bootstrap);
+    let mut state = open(root.path())?;
+    commands::touch(&mut state, "f", false)?;
+    let journal = SessionState::directory_for(root.path())?.join(".vsh_state.journal");
+    fs::hard_link(&journal, root.path().join("alias"))?;
+    let before = fs::read(&journal)?;
+    let error = commands::rm(&mut state, "alias", false)
+        .err()
+        .context("private alias must be refused")?;
+    assert!(error.to_string().contains("hard-link alias"), "{error:#}");
+    assert!(root.path().join("alias").is_file());
+    assert_eq!(fs::read(&journal)?, before);
+    std::os::unix::fs::symlink("alias", root.path().join("indirect"))?;
+    assert!(commands::rm(&mut state, "indirect", false).is_err());
+    assert_eq!(fs::read(&journal)?, before);
+    Ok(())
+}
+
+#[test]
 fn replacing_a_root_does_not_replay_another_directorys_history() -> anyhow::Result<()> {
     let parent = tempfile::tempdir()?;
     let root = parent.path().join("root");
