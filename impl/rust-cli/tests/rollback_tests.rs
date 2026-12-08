@@ -61,6 +61,7 @@ fn rollback_reverses_and_marks_every_operation() {
     assert!(!root.path().join("kept").exists());
 
     // The same after a restart.
+    drop(state);
     let reloaded = open(&root);
     assert!(reloaded.active_transaction.is_none());
     assert!(live(&reloaded).is_empty());
@@ -220,9 +221,11 @@ fn an_open_transaction_keeps_its_operations_past_the_history_limit() {
     // back under the limit, and a restart agrees with that.
     commands::touch(&mut state, "after", false).unwrap();
     assert_eq!(state.history.len(), 1);
+    let expected = state.history[0].id;
+    drop(state);
     let reloaded = open(&root);
     assert_eq!(reloaded.history.len(), 1);
-    assert_eq!(reloaded.history[0].id, state.history[0].id);
+    assert_eq!(reloaded.history[0].id, expected);
 }
 
 /// The same after a restart: the kept operations are in the journal, and the

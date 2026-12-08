@@ -377,7 +377,10 @@ fn security_no_privilege_escalation() {
 
     let euid = nix::unistd::geteuid().as_raw();
     let mut checked = 0;
-    let mut pending = vec![temp.path().to_path_buf()];
+    let mut pending = vec![
+        temp.path().to_path_buf(),
+        vsh::session_state::SessionState::directory_for(temp.path()).unwrap(),
+    ];
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();

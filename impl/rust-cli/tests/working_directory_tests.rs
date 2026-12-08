@@ -95,13 +95,14 @@ fn cd_does_not_follow_a_symlink_out_of_the_root() {
 
     assert!(fails(&mut state, "cd out"));
     assert_eq!(state.cwd(), sandbox.root);
-    let (message, status) = refusal(&sandbox.root, "cd out");
-    assert!(message.contains("outside the session root"), "{message}");
-    assert_eq!(status, Some(1));
 
     // A link that stays inside the root is followed.
     run(&mut state, "cd in").unwrap();
     assert_eq!(state.cwd(), sandbox.root.join("real"));
+    drop(state);
+    let (message, status) = refusal(&sandbox.root, "cd out");
+    assert!(message.contains("outside the session root"), "{message}");
+    assert_eq!(status, Some(1));
 }
 
 #[test]
@@ -207,7 +208,8 @@ fn shell(root: &std::path::Path, script: &str) -> std::process::Output {
 /// file.
 #[test]
 fn a_redirection_below_the_root_is_recorded_under_its_own_path() {
-    let (sandbox, _state) = sandbox();
+    let (sandbox, initial_state) = sandbox();
+    drop(initial_state);
     fs::create_dir(sandbox.root.join("sub")).unwrap();
     let file = sandbox.root.join("sub/f");
 
@@ -225,6 +227,7 @@ fn a_redirection_below_the_root_is_recorded_under_its_own_path() {
         .iter()
         .all(|op| !op.path.starts_with("sub/sub")));
 
+    drop(saved);
     // Undo works from anywhere: here from the root, in a new shell.
     let run = shell(&sandbox.root, "undo");
     assert!(
@@ -247,7 +250,8 @@ fn a_redirection_below_the_root_is_recorded_under_its_own_path() {
 /// the session root.
 #[test]
 fn a_redirected_ls_lists_the_working_directory() {
-    let (sandbox, _state) = sandbox();
+    let (sandbox, initial_state) = sandbox();
+    drop(initial_state);
     fs::create_dir(sandbox.root.join("sub")).unwrap();
     fs::write(sandbox.root.join("sub/inside"), "").unwrap();
     fs::write(sandbox.root.join("at-root"), "").unwrap();
@@ -287,6 +291,7 @@ fn a_directory_whose_name_is_not_text_is_not_entered() {
 
     assert!(fails(&mut state, "cd link"));
     assert_eq!(state.cwd(), sandbox.root);
+    drop(state);
     let (message, status) = refusal(&sandbox.root, "cd link");
     assert!(message.contains("not valid UTF-8"), "{message}");
     assert_eq!(status, Some(1));
@@ -385,6 +390,7 @@ fn a_real_path_inside_the_root_names_that_file() {
         sandbox.root.join("etc/passwd")
     );
 
+    drop(state);
     let output = shell(
         &sandbox.root,
         "cd sub; touch ~+/made; mkdir ~+/dir; cd dir; touch ~-/second",
@@ -406,7 +412,8 @@ fn a_real_path_inside_the_root_names_that_file() {
 /// and `~-` named wherever the shell's parent had been.
 #[test]
 fn tilde_plus_and_minus_in_program_arguments_follow_cd() {
-    let (sandbox, _state) = sandbox();
+    let (sandbox, initial_state) = sandbox();
+    drop(initial_state);
     fs::create_dir(sandbox.root.join("sub")).unwrap();
 
     let output = shell(

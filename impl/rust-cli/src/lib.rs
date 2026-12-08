@@ -42,6 +42,7 @@ pub mod quotes;
 pub mod redirection;
 pub mod repl;
 pub mod secure_erase;
+pub mod session_state;
 pub mod signals;
 pub mod state;
 pub mod test_command;

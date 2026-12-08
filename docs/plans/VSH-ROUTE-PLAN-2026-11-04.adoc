@@ -1651,3 +1651,43 @@ hole (b). It is in `VSH-PRODUCT-REVIEW-2026-11-17.adoc`.
 * The owner ruled on its section 10 the same day: OD-42 to OD-45, in "Owner
   rulings (2026-11-17)" above. Hole (b) stays open until the change-set engine
   (OD-45).
+
+[[c3-result]]
+== C3 implementation evidence (2026-12-08)
+
+The separate C3 change implements OD-67's private per-root namespace and
+lifetime lock. Journal and RMO audit writes use that directory; legacy
+root-relative JSON history is copied, synced and checked before its source
+is archived. Pre-containment journals are refused with a new header domain
+rather than replayed under the new path interpretation. Existing directory
+entries are synced on every open, so retrying a failed creation does not
+skip the parent durability barrier (OD-66).
+
+Built-in mutations protect the application state namespace and its ancestors
+by device/inode identity, through the root capability. Undo and redo use the
+same protection. Complete rejected-tail, rewrite-temporary and migration
+copies are scrubbed only for the recorded path before obliteration proceeds.
+Unrelated recovery copies retain their bytes. A damaged or unrooted recovery
+copy refuses irreversible deletion and preserves the evidence for C5.
+
+Local Debian validation: the complete Rust regression run passed, including
+the simulated and physical journal crash matrices. All 12 ignored stress
+cases passed under the existing thresholds, serially, in 61.63 seconds with
+both roots and private state on tmpfs. Separate disk-backed tests passed for
+owner modes, two independent processes contending across state namespaces,
+root replacement, aliases, undo/redo protection and recovery-copy scrubbing.
+A failure-injection test verifies that a second attempt syncs directories
+left behind by a failed parent sync. Clippy passes for all targets and all
+features with warnings denied. Hosted CI and independent review remain
+landing requirements; these measurements do not establish macOS or Windows
+acceptance or a power-loss guarantee for hardware outside the crash model.
+
+The full Idris2 package builds with StateProtection included, using Idris2
+0.8.0. Its total theorems show ancestor/descendant and alias denial and
+preservation for admitted writes in the identity model. This is a model
+proof. Rust-to-Idris2 correspondence, directory-handle refinement, kernel
+locking, namespace races, FFI ownership and durability assumptions remain
+unproved. Creusot/Pearlite and Verus obligations are pending; no application
+verification result is claimed for either. The distinct-root overlap
+registry of G2, non-Unix operation, external-command isolation, C4's content
+store and C5's explicit damaged-state recovery remain open.

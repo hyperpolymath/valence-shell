@@ -58,7 +58,10 @@ fn history_from_before_the_root_relative_format_is_not_applied() {
     fs::write(root_path.join(".vsh_state.json"), old).unwrap();
     shell(&root_path, "undo");
     assert!(root_path.join("keep").exists(), "legacy record was applied");
-    assert!(root_path.join(".vsh_state.json.legacy").exists());
+    assert!(vsh::session_state::SessionState::directory_for(&root_path)
+        .unwrap()
+        .join(".vsh_state.json.legacy")
+        .exists());
 }
 
 /// A background job goes on writing through the file its redirection

@@ -4378,7 +4378,9 @@ mod tests {
     fn test_variable_expansion_simple() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test simple variable expansion
         state.set_variable("NAME", "Alice");
@@ -4397,7 +4399,9 @@ mod tests {
     fn test_variable_expansion_braced() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         state.set_variable("VAR", "test");
 
@@ -4416,7 +4420,9 @@ mod tests {
     fn test_variable_expansion_special() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test $?
         state.last_exit_code = 42;
@@ -4432,7 +4438,9 @@ mod tests {
     fn test_variable_expansion_multiple() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         state.set_variable("FIRST", "Hello");
         state.set_variable("SECOND", "World");
@@ -4524,7 +4532,9 @@ mod tests {
     fn test_single_quotes_no_expansion() {
         use crate::state::ShellState;
 
-        let _state = ShellState::new("/tmp/vsh_test").unwrap();
+        let _state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test that tokenize correctly preserves $ in single quotes
         let tokens = tokenize("echo '$NAME'").unwrap();
@@ -4541,7 +4551,9 @@ mod tests {
     fn test_double_quotes_with_expansion() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // An external command: its argument is a typed word, expanded by
@@ -4571,7 +4583,9 @@ mod tests {
     fn test_backslash_escaping_outside_quotes() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // Test that \$ prevents expansion
@@ -4583,7 +4597,9 @@ mod tests {
     fn test_backslash_in_double_quotes() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // Test that \$ in double quotes prevents expansion
@@ -4638,7 +4654,9 @@ mod tests {
     fn test_positional_param_expansion() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_positional_params(vec!["arg1".to_string(), "arg2".to_string()]);
 
         // Test $1 expansion
@@ -4655,7 +4673,9 @@ mod tests {
     fn test_special_var_dollar_zero() {
         use crate::state::ShellState;
 
-        let state = ShellState::new("/tmp/vsh_test").unwrap();
+        let state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test $0 expansion
         assert_eq!(state.expand_variable("0"), "vsh");
@@ -4665,7 +4685,9 @@ mod tests {
     fn test_positional_param_in_command() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_positional_params(vec!["myfile".to_string()]);
 
         // Test using $1 in a command
@@ -5280,7 +5302,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_literal() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         let content = "Line 1\nLine 2\nLine 3";
 
         let processed = process_heredoc_content(content, false, false, &mut state).unwrap();
@@ -5290,7 +5316,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_with_expansion() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         state.set_variable("name", "World");
 
         let content = "Hello $name\nResult: $((5 + 3))";
@@ -5301,7 +5331,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_strip_tabs() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         let content = "\tLine 1\n\t\tLine 2\n\t\t\tLine 3";
 
         let processed = process_heredoc_content(content, true, false, &mut state).unwrap();

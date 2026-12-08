@@ -16,6 +16,7 @@ modules = Filesystem.Axioms
         , Filesystem.Operations
         , Filesystem.Composition
         , Filesystem.RMO
+        , Filesystem.StateProtection
 
 -- Dependencies
 depends = base >= 0.6.0

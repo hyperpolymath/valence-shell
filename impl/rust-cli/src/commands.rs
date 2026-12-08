@@ -1105,7 +1105,16 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         // The recorded path beneath the session root. Every change below
         // goes through the handle on the root: a directory in the path that
         // has been replaced by a link out of the root since is refused.
-        let in_root = state.contained_abs(&path)?;
+        // Moves validate their two recorded paths in their own arm. Variable
+        // operations carry a variable name and perform no filesystem mutation.
+        let in_root = if matches!(
+            inverse_type,
+            OperationType::Move | OperationType::SetVariable | OperationType::UnsetVariable
+        ) {
+            std::path::PathBuf::new()
+        } else {
+            state.contained_abs(&path)?
+        };
 
         // Execute inverse operation
         match inverse_type {

@@ -16,7 +16,12 @@ use vsh::commands::secure_deletion::{obliterate_path, secure_delete};
 use vsh::state::ShellState;
 
 fn audit_log(sandbox: &Sandbox) -> String {
-    fs::read_to_string(sandbox.root.join(".vsh-audit.log")).unwrap_or_default()
+    fs::read_to_string(
+        vsh::session_state::SessionState::directory_for(&sandbox.root)
+            .unwrap()
+            .join(".vsh-audit.log"),
+    )
+    .unwrap_or_default()
 }
 
 #[test]
@@ -106,7 +111,12 @@ fn nothing_is_destroyed_when_the_audit_entry_cannot_be_written() {
     fs::create_dir(sandbox.root.join("d")).unwrap();
     fs::write(sandbox.root.join("d/inner"), "INNER").unwrap();
     // A directory where the audit log should be: no entry can be written.
-    fs::create_dir(sandbox.root.join(".vsh-audit.log")).unwrap();
+    fs::create_dir(
+        vsh::session_state::SessionState::directory_for(&sandbox.root)
+            .unwrap()
+            .join(".vsh-audit.log"),
+    )
+    .unwrap();
 
     for target in ["f", "d"] {
         let refused = obliterate_path(&mut state, target, false, true).unwrap_err();
@@ -159,7 +169,8 @@ fn a_directory_holding_a_hard_linked_file_is_refused_whole() {
 
 #[test]
 fn secure_delete_refuses_links_too() {
-    let (sandbox, _state) = sandbox();
+    let (sandbox, initial_state) = sandbox();
+    drop(initial_state);
     fs::write(sandbox.outside.join("victim"), "PRECIOUS").unwrap();
     fs::write(sandbox.outside.join("other"), "OTHER").unwrap();
     symlink(sandbox.outside.join("victim"), sandbox.root.join("sl")).unwrap();
@@ -216,7 +227,12 @@ fn obliterate_scrubs_the_history_of_the_path() {
         }
     }
     assert!(state.redo_stack.iter().all(|op| op.path != "f"));
-    let saved = fs::read(sandbox.root.join(".vsh_state.journal")).unwrap();
+    let saved = fs::read(
+        vsh::session_state::SessionState::directory_for(&sandbox.root)
+            .unwrap()
+            .join(".vsh_state.journal"),
+    )
+    .unwrap();
     let journal = vsh::journal::decode(&saved);
     assert_eq!(journal.accepted, saved.len());
     let records: Vec<_> = journal
@@ -299,7 +315,9 @@ fn nothing_is_destroyed_when_the_scrubbed_history_cannot_be_saved() {
     };
     let redo_entries = state.get_redo_stack().len();
     // A directory where the saved state should be: it cannot be written.
-    let saved = sandbox.root.join(".vsh_state.journal");
+    let saved = vsh::session_state::SessionState::directory_for(&sandbox.root)
+        .unwrap()
+        .join(".vsh_state.journal");
     let _ = fs::remove_file(&saved);
     fs::create_dir(&saved).unwrap();
 
@@ -343,6 +361,7 @@ fn obliterate_scrubs_what_the_history_holds_under_another_name() {
         !state.get_redo_stack().iter().any(holds_it),
         "in the redo stack"
     );
+    drop(state);
     let reloaded = ShellState::new(sandbox.root.to_str().unwrap()).unwrap();
     assert!(!reloaded.history.iter().any(holds_it), "in the saved state");
 }
@@ -378,7 +397,8 @@ fn holds(op: &vsh::state::Operation, content: &[u8]) -> bool {
 #[test]
 fn obliterate_scrubs_content_that_was_saved_through_a_link() {
     for remove_the_link_first in [false, true] {
-        let (sandbox, _state) = sandbox();
+        let (sandbox, initial_state) = sandbox();
+        drop(initial_state);
         fs::write(sandbox.root.join("real"), "SECRET-THROUGH-LINK").unwrap();
         symlink("real", sandbox.root.join("alias")).unwrap();
         let mut script = String::from("echo replacement > alias; ");
@@ -486,7 +506,8 @@ fn an_obliteration_that_fails_part_way_is_recorded_as_failed() {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
-    let (sandbox, _state) = sandbox();
+    let (sandbox, initial_state) = sandbox();
+    drop(initial_state);
     fs::create_dir_all(sandbox.root.join("dir/inner")).unwrap();
     fs::write(sandbox.root.join("dir/a"), "CONTENT").unwrap();
 
@@ -583,7 +604,9 @@ fn the_scrubbed_history_is_saved_to_a_new_file_before_destruction() {
     fs::write(sandbox.root.join("f"), "SECRET").unwrap();
     vsh::commands::rm(&mut state, "f", false).unwrap();
     vsh::commands::undo(&mut state, 1, false).unwrap();
-    let saved = sandbox.root.join(".vsh_state.journal");
+    let saved = vsh::session_state::SessionState::directory_for(&sandbox.root)
+        .unwrap()
+        .join(".vsh_state.journal");
     let before = fs::metadata(&saved).unwrap().ino();
 
     obliterate_path(&mut state, "f", false, true).unwrap();

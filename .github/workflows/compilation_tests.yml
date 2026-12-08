@@ -103,7 +103,11 @@ jobs:
         timeout-minutes: 5
         env:
           TMPDIR: /dev/shm
-        run: cargo test --test stress_tests -- --ignored --test-threads=1
+        run: |
+          set -euo pipefail
+          state_base=$(mktemp -d /dev/shm/vsh-state.XXXXXX)
+          trap 'rm -rf -- "$state_base"' EXIT
+          XDG_STATE_HOME="$state_base" cargo test --test stress_tests -- --ignored --test-threads=1
 
   # ============================================================
   # MSRV (Minimum Supported Rust Version)

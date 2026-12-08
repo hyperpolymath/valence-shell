@@ -92,7 +92,9 @@ fn open(root: &Path) -> anyhow::Result<ShellState> {
 
 fn state_files(root: &Path) -> Files {
     let mut files = Files::new();
-    for entry in fs::read_dir(root).unwrap() {
+    for entry in
+        fs::read_dir(vsh::session_state::SessionState::directory_for(root).unwrap()).unwrap()
+    {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(".vsh_state") && entry.path().is_file() {
@@ -104,8 +106,10 @@ fn state_files(root: &Path) -> Files {
 
 fn materialise(files: &Files) -> TempDir {
     let dir = TempDir::new().unwrap();
+    drop(open(dir.path()).unwrap());
+    let state_dir = vsh::session_state::SessionState::directory_for(dir.path()).unwrap();
     for (name, bytes) in files {
-        fs::write(dir.path().join(name), bytes).unwrap();
+        fs::write(state_dir.join(name), bytes).unwrap();
     }
     dir
 }
