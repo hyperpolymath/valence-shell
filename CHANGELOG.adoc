@@ -168,6 +168,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit. Glob expansion is the first user; operation-history retention (#190)
   is the intended second. The grade laws are property-tested, not proved.
 
+=== Changed — 2026-11-17 (A2ML descriptiles moved into the repo deed)
+
+- The retired `.machine_readable/6a2/` A2ML files (STATE, META, ECOSYSTEM,
+  AGENTIC, NEUROSYM, PLAYBOOK, the directory manifest, the anchor and the
+  directory README) are archived verbatim under `archive/a2ml-v1/` with their
+  history. `valence-shell_chora.deed`, a `repo-deed` that passes the standards
+  `deed_lint`, carries the fields that have a mapping row and keeps most of
+  the others as comments. The rest is kept only in the archive, among it the
+  STATE journal and status blocks and the directory manifest and README
+  (ledger rows S-6 to S-9, G-1, R-1). Every field's disposition,
+  including the items that need owner input, is in
+  `archive/a2ml-v1/MIGRATION-LEDGER.adoc`.
+  Addresses Hypatia SD004 and SD007. The last SD007 line, an owner-policy
+  row of `.claude/CLAUDE.md`, now points at the deed (ledger row U-2,
+  resolved 2026-11-17).
+
 === Changed — 2026-11-01 (assurance-boundary re-audit)
 
 - Corrected prose that had drifted across the assurance boundary. The audit
