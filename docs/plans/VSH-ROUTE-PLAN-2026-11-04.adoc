@@ -432,7 +432,29 @@ failure-injection test. Until then it is a known limit of #230.
 |*OD-67* |*Before any C3 code, a ruling says where the shell's state lives*
 (2026-12-07).
 |C4's store for old contents will live in the same place, and the choice may
-serve other tools of the estate. The options go to the owner with the selector.
+serve other tools of the estate. For the authorised C3 implementation
+(2026-12-08), use the standard per-user XDG state namespace:
+`$XDG_STATE_HOME/valence-shell/<sha256(canonical-root-bytes)>/`, falling back
+to `$HOME/.local/state` when XDG_STATE_HOME is absent, empty or relative.
+This retains the existing audit application's `valence-shell` namespace;
+it does not create a shared estate-wide service. Directories are owned by
+the invoking uid and mode 0700; state, binding and audit files are 0600.
+The root's device/inode binding prevents replay after path replacement.
+
+Take a non-blocking exclusive flock on the canonical root directory for
+the session lifetime. Only a filesystem which cannot lock directories may
+use the private per-root lock file; contention never selects a fallback.
+The directory lock coordinates the same root across XDG namespaces on
+supported Unix filesystems. The fallback only coordinates that namespace.
+An overlap registry for distinct ancestor/descendant roots (the larger G2
+contract) and non-Unix support remain open; C3 must not claim either.
+
+Protect the application state directory, its contents and ancestors by
+filesystem identity through the root capability, including aliases, for
+built-in mutation, redirection, undo, redo and obliteration. External
+programs retain the invoking user's filesystem permissions. Complete
+recovery copies must be scrubbed by recorded path; ambiguous or damaged
+copies block irreversible deletion until C5 supplies explicit recovery.
 |===
 
 '''''
