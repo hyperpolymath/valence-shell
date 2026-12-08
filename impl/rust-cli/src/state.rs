@@ -335,6 +335,8 @@ pub struct ShellState {
     /// before or after it. The model is `proofs/agda/JournalModel.agda`.
     storage: Box<dyn Storage + Send>,
 
+    session: Option<crate::session_state::SessionState>,
+
     /// Records in the journal since its last snapshot record. The journal
     /// is rewritten as one snapshot once this outgrows the history, which
     /// keeps persistence amortised O(1) per operation.
@@ -480,9 +482,9 @@ impl ShellState {
 
     /// Create new shell state with given root.
     ///
-    /// State is kept in `<root>/.vsh_state.journal`. A `.vsh_state.json`
-    /// written by an earlier version is read once, converted, and renamed
-    /// to `.vsh_state.json.migrated`.
+    /// State is kept in the private XDG namespace selected by `SessionState`.
+    /// Legacy root-relative JSON history is copied and synced before its
+    /// source is archived into that namespace. In-root journals are refused.
     ///
     /// # Errors
     ///
@@ -490,9 +492,18 @@ impl ShellState {
     /// overwritten in that case: the files are left as they are.
     pub fn new(root: &str) -> Result<Self> {
         let root_path = Self::prepare_root(root)?;
-        let storage = FileStorage::new(root_path.join(JOURNAL_FILE_NAME));
+        let session = crate::session_state::SessionState::open(&root_path)?;
+        let journal_path = session.directory.join(JOURNAL_FILE_NAME);
+        if root_path.join(JOURNAL_FILE_NAME).exists() {
+            anyhow::bail!("Pre-containment journals in the session root are refused; preserve them for explicit recovery");
+        }
+        let storage = FileStorage::new(journal_path);
         let legacy = root_path.join(LEGACY_STATE_FILE_NAME);
-        Self::open(root_path, Box::new(storage), Some(&legacy))
+        let mut state = Self::open(root_path, Box::new(storage), Some(&legacy), Some(session))?;
+        if legacy.exists() {
+            state.archive_remaining_legacy(&legacy)?;
+        }
+        Ok(state)
     }
 
     /// Create shell state that persists to `storage` instead of a file
@@ -504,7 +515,7 @@ impl ShellState {
     /// As [`Self::new`].
     pub fn with_storage(root: &str, storage: Box<dyn Storage + Send>) -> Result<Self> {
         let root_path = Self::prepare_root(root)?;
-        Self::open(root_path, storage, None)
+        Self::open(root_path, storage, None, None)
     }
 
     fn prepare_root(root: &str) -> Result<PathBuf> {
@@ -521,9 +532,13 @@ impl ShellState {
         root_path: PathBuf,
         storage: Box<dyn Storage + Send>,
         legacy: Option<&Path>,
+        session: Option<crate::session_state::SessionState>,
     ) -> Result<Self> {
         let root_dir = cap_std::fs::Dir::open_ambient_dir(&root_path, cap_std::ambient_authority())
             .context("Failed to open sandbox root")?;
+        if let Some(session) = &session {
+            session.check_root(&root_dir)?;
+        }
 
         let mut state = Self {
             cwd: root_path.clone(),
@@ -534,6 +549,7 @@ impl ShellState {
             active_transaction: None,
             transactions: Vec::new(),
             storage,
+            session,
             journal_records: 0,
             rewrite_pending: false,
             undone_run: 0..0,
@@ -1277,11 +1293,29 @@ impl ShellState {
                 full.display()
             );
         }
+        if let Some(session) = &self.session {
+            session.protect(&self.root_dir, relative)?;
+        }
         Ok(if relative.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
             relative.to_path_buf()
         })
+    }
+
+    pub(crate) fn audit_path(&self) -> PathBuf {
+        self.session
+            .as_ref()
+            .map(|session| session.directory.clone())
+            .unwrap_or_else(|| self.root.clone())
+            .join(".vsh-audit.log")
+    }
+
+    fn check_state_location(&self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.check_location()?;
+        }
+        Ok(())
     }
 
     /// Resolve a path relative to sandbox root
@@ -1342,6 +1376,7 @@ impl ShellState {
     /// Persist one mutation that has just been applied to this state, as
     /// one journal record, appended and synced.
     fn persist(&mut self, mutation: Mutation) -> Result<()> {
+        self.check_state_location()?;
         if self.journal_due_for_rewrite() {
             return self.rewrite_journal();
         }
@@ -1388,6 +1423,7 @@ impl ShellState {
     /// old journal or the new one, and both load to this state (model:
     /// `compaction-safe`).
     pub(crate) fn rewrite_journal(&mut self) -> Result<()> {
+        self.check_state_location()?;
         let snapshot = EventRef::Snapshot(SnapshotRef {
             version: SNAPSHOT_VERSION,
             history: &self.history,
@@ -1499,7 +1535,7 @@ impl ShellState {
         let snapshot: Snapshot = serde_json::from_slice(&json)
             .with_context(|| format!("{} is not a valid saved shell state", legacy.display()))?;
         if snapshot.version == 0 {
-            let backup = Self::set_legacy_aside(legacy, ".legacy")?;
+            let backup = self.set_legacy_aside(legacy, ".legacy", &json)?;
             eprintln!(
                 "Legacy history uses unrooted paths and was set aside at {}",
                 backup.display()
@@ -1510,7 +1546,7 @@ impl ShellState {
         self.rewrite_journal()
             .context("Failed to convert the saved shell state to a journal")?;
 
-        if let Err(e) = Self::set_legacy_aside(legacy, ".migrated") {
+        if let Err(e) = self.set_legacy_aside(legacy, ".migrated", &json) {
             eprintln!(
                 "{} could not rename {} after converting it: {}",
                 "Warning:".bright_yellow(),
@@ -1528,28 +1564,175 @@ impl ShellState {
     /// The new name is made as a second link to the file and the old name is
     /// then removed. Making a link fails when the name exists, which a rename
     /// does not, so nothing can be overwritten between a check and the move.
-    fn set_legacy_aside(legacy: &Path, suffix: &str) -> io::Result<PathBuf> {
-        const ATTEMPTS: u32 = 1000;
-        for attempt in 0..ATTEMPTS {
-            let mut name = legacy.as_os_str().to_owned();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "archive legacy state in its private directory"
+    )]
+    fn set_legacy_aside(&self, legacy: &Path, suffix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        use std::io::Write;
+        let directory = self
+            .session
+            .as_ref()
+            .map(|s| s.directory.as_path())
+            .unwrap_or_else(|| legacy.parent().unwrap_or(Path::new(".")));
+        for attempt in 0..1000 {
+            let mut name = legacy
+                .file_name()
+                .ok_or_else(|| io::Error::other("legacy state has no name"))?
+                .to_owned();
             name.push(suffix);
             if attempt > 0 {
                 name.push(format!(".{attempt}"));
             }
-            let candidate = PathBuf::from(name);
-            match fs::hard_link(legacy, &candidate) {
-                Ok(()) => {
+            let candidate = directory.join(name);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match options.open(&candidate) {
+                Ok(mut file) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    fs::File::open(directory)?.sync_all()?;
                     fs::remove_file(legacy)?;
+                    #[cfg(unix)]
+                    fs::File::open(legacy.parent().unwrap_or(Path::new(".")))?.sync_all()?;
                     return Ok(candidate);
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
             }
         }
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{ATTEMPTS} earlier backups are in the way"),
+            "earlier legacy backups occupy all candidate names",
         ))
+    }
+
+    fn archive_remaining_legacy(&mut self, legacy: &Path) -> Result<()> {
+        if let Some(bytes) = FileStorage::new(legacy).read()? {
+            let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+            let suffix = if snapshot.version == 0 {
+                ".legacy"
+            } else {
+                ".migrated"
+            };
+            self.set_legacy_aside(legacy, suffix, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Sanitize complete recovery copies before irreversible deletion.
+    /// Incomplete copies require explicit recovery. Unrelated complete copies
+    /// retain their original bytes.
+    pub(crate) fn scrub_sidecars(&self, rooted: &str, by: Uuid) -> Result<()> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        session.check_location()?;
+        let target = self.real_location(rooted);
+        let mut replacements = Vec::new();
+        for entry in fs::read_dir(&session.directory)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let framed = name.starts_with(".vsh_state.journal.rejected.")
+                || (name.starts_with(".vsh_state.journal.") && name.ends_with(".tmp"));
+            let legacy = name.starts_with(".vsh_state.json.migrated")
+                || name.starts_with(".vsh_state.json.legacy");
+            if !framed && !legacy {
+                continue;
+            }
+            let path = entry.path();
+            let bytes = FileStorage::new(&path)
+                .read()?
+                .context("recovery copy disappeared")?;
+            let mut payloads = Vec::new();
+            if framed {
+                let decoded = journal::decode(&bytes);
+                if decoded.accepted != bytes.len() {
+                    anyhow::bail!(
+                        "Recovery copy {} is incomplete or damaged; recover it before obliterate",
+                        path.display()
+                    );
+                }
+                for payload in decoded.records {
+                    let _: Event =
+                        serde_json::from_slice(payload).context("unrecognized recovery record")?;
+                    payloads.push(serde_json::from_slice::<serde_json::Value>(payload)?);
+                }
+            } else {
+                let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+                if snapshot.version != SNAPSHOT_VERSION {
+                    anyhow::bail!("Unrooted legacy recovery copy {} requires explicit recovery before obliterate", path.display());
+                }
+                payloads.push(serde_json::from_slice::<serde_json::Value>(&bytes)?);
+            }
+            let mut changed = false;
+            for payload in &mut payloads {
+                changed |= self.scrub_recovery_value(payload, rooted, &target, by)?;
+            }
+            if !changed {
+                continue;
+            }
+            let mut replacement = Vec::new();
+            for payload in payloads {
+                let bytes = serde_json::to_vec(&payload)?;
+                if framed {
+                    journal::write_frame(&mut replacement, &bytes)?;
+                } else {
+                    replacement.extend_from_slice(&bytes);
+                }
+            }
+            replacements.push((path, replacement));
+        }
+        for (path, bytes) in replacements {
+            FileStorage::new(&path)
+                .replace(&bytes)
+                .with_context(|| format!("Failed to scrub recovery copy {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn scrub_recovery_value(
+        &self,
+        value: &mut serde_json::Value,
+        rooted: &str,
+        target: &Path,
+        by: Uuid,
+    ) -> Result<bool> {
+        if value.get("op_type").is_some() && value.get("path").is_some() {
+            let mut op: Operation = serde_json::from_value(value.clone())?;
+            if !self.concerns(&op, rooted, target) {
+                return Ok(false);
+            }
+            op.undo_data = None;
+            op.undo_meta = None;
+            op.undone = true;
+            op.undone_by = Some(by);
+            *value = serde_json::to_value(op)?;
+            return Ok(true);
+        }
+        let mut changed = false;
+        match value {
+            serde_json::Value::Array(values) => {
+                for child in values {
+                    changed |= self.scrub_recovery_value(child, rooted, target, by)?;
+                }
+            }
+            serde_json::Value::Object(values) => {
+                for child in values.values_mut() {
+                    changed |= self.scrub_recovery_value(child, rooted, target, by)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(changed)
     }
 
     /// Apply one journal event to the in-memory state (model: `apply`).
@@ -2029,6 +2212,10 @@ fn append_event(storage: &mut dyn Storage, event: &EventRef<'_>) -> Result<()> {
 /// record already reported saved in it.
 ///
 /// Returns the directories that were synced, outermost first.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bootstrap the session root before its capability can be opened"
+)]
 fn create_dir_durably(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut missing = Vec::new();
     let mut next = Some(dir);
@@ -2678,15 +2865,24 @@ mod tests {
     use crate::journal::SimStorage;
 
     fn persisted_root() -> tempfile::TempDir {
-        tempfile::TempDir::new().unwrap()
+        let root = tempfile::TempDir::new().unwrap();
+        drop(reopen(&root));
+        root
     }
 
     fn reopen(root: &tempfile::TempDir) -> ShellState {
         ShellState::new(root.path().to_str().unwrap()).unwrap()
     }
 
+    fn restart(root: &tempfile::TempDir, previous: &mut ShellState) -> ShellState {
+        previous.session.take();
+        reopen(root)
+    }
+
     fn journal_path(root: &tempfile::TempDir) -> PathBuf {
-        root.path().join(JOURNAL_FILE_NAME)
+        crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(JOURNAL_FILE_NAME)
     }
 
     /// The payloads of the records in the journal file, as text.
@@ -2749,7 +2945,7 @@ mod tests {
         assert_eq!(journal_records(&root).len(), 4);
         assert!(!root.path().join(LEGACY_STATE_FILE_NAME).exists());
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(summary(&reloaded), summary(&state));
     }
 
@@ -2768,7 +2964,7 @@ mod tests {
         );
         assert!(records[0].starts_with("{\"Snapshot\""));
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(summary(&reloaded), summary(&state));
     }
 
@@ -2784,7 +2980,7 @@ mod tests {
 
         // The reopened state has the default (larger) limit, so the trim must
         // come from the journal, not from re-applying a limit.
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(summary(&reloaded), summary(&state));
     }
 
@@ -2823,16 +3019,17 @@ mod tests {
         record(&mut state, "b");
         let torn = append_torn_record(&root);
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(summary(&reloaded), summary(&state));
 
         // The journal is clean again, and the torn bytes were kept.
         assert_eq!(journal_records(&root).len(), 2);
-        let aside: Vec<PathBuf> = fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.to_string_lossy().contains(".rejected."))
-            .collect();
+        let aside: Vec<PathBuf> =
+            fs::read_dir(crate::session_state::SessionState::directory_for(root.path()).unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.to_string_lossy().contains(".rejected."))
+                .collect();
         assert_eq!(aside.len(), 1);
         assert_eq!(fs::read(&aside[0]).unwrap(), torn);
     }
@@ -2845,12 +3042,12 @@ mod tests {
         append_torn_record(&root);
 
         // The restarted shell keeps working after the crash...
-        let mut restarted = reopen(&root);
+        let mut restarted = restart(&root, &mut state);
         record(&mut restarted, "b");
         record(&mut restarted, "c");
 
         // ...and those later operations must not hide behind the torn record.
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut restarted);
         assert_eq!(reloaded.history.len(), 3);
         assert_eq!(summary(&reloaded), summary(&restarted));
     }
@@ -2879,7 +3076,7 @@ mod tests {
         record(&mut state, "a");
         state.set_previous_dir(PathBuf::from("/tmp/elsewhere"));
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(
             reloaded.previous_dir.as_deref(),
             Some(Path::new("/tmp/elsewhere"))
@@ -2900,7 +3097,7 @@ mod tests {
         assert!(records[0].starts_with("{\"Begun\""));
         assert_eq!(records[2], "\"Committed\"");
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert!(reloaded.active_transaction.is_none());
         assert_eq!(reloaded.transactions.len(), 1);
         assert_eq!(reloaded.transactions[0].id, txn);
@@ -2936,7 +3133,7 @@ mod tests {
             .iter()
             .all(|op| op.id == before));
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert!(reloaded.active_transaction.is_none());
         assert_eq!(summary(&reloaded), summary(&state));
     }
@@ -3070,7 +3267,9 @@ mod tests {
         fs::set_permissions(&legacy, fs::Permissions::from_mode(0o644)).unwrap();
 
         reopen(&root);
-        let migrated = root.path().join(".vsh_state.json.migrated");
+        let migrated = crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(".vsh_state.json.migrated");
         let mode = fs::metadata(migrated).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
@@ -3211,7 +3410,7 @@ mod tests {
         assert_eq!(state.history[1].undone_by, Some(made[2]));
         assert_eq!(state.history[2].transaction_id, Some(made[4]));
         assert_eq!(state.transactions[0].id, made[5]);
-        let txn = state.active_transaction.as_ref().unwrap();
+        let txn = state.active_transaction.as_ref().unwrap().clone();
         assert_eq!(txn.id, made[4]);
         assert_eq!(txn.operations, vec![made[3]]);
     }
@@ -3222,13 +3421,13 @@ mod tests {
         let legacy = root.path().join(LEGACY_STATE_FILE_NAME);
         fs::write(&legacy, LEGACY_STATE).unwrap();
 
-        let state = reopen(&root);
+        let mut state = reopen(&root);
         assert_eq!(state.history.len(), 3);
         assert_eq!(state.history[0].op_type, OperationType::Mkdir);
         assert_eq!(state.history[1].undo_data.as_deref(), Some(&b"hi\n"[..]));
         assert!(state.history[1].undone);
         assert_eq!(state.transactions.len(), 1);
-        let txn = state.active_transaction.as_ref().unwrap();
+        let txn = state.active_transaction.as_ref().unwrap().clone();
         assert_eq!(txn.name, "draft");
         assert_eq!(txn.operations, vec![state.history[2].id]);
         assert_eq!(
@@ -3238,11 +3437,13 @@ mod tests {
 
         // The journal now holds the state; the old file is renamed, not lost.
         assert!(!legacy.exists());
-        let migrated = root.path().join(".vsh_state.json.migrated");
+        let migrated = crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(".vsh_state.json.migrated");
         assert_eq!(fs::read_to_string(migrated).unwrap(), LEGACY_STATE);
         assert_eq!(journal_records(&root).len(), 1);
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         assert_eq!(summary(&reloaded), summary(&state));
         assert_eq!(
             reloaded.active_transaction.as_ref().unwrap().operations,
@@ -3255,9 +3456,13 @@ mod tests {
         let root = persisted_root();
         let legacy = root.path().join(LEGACY_STATE_FILE_NAME);
         fs::write(&legacy, LEGACY_STATE).unwrap();
-        let earlier = root.path().join(".vsh_state.json.migrated");
+        let earlier = crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(".vsh_state.json.migrated");
         fs::write(&earlier, "an earlier backup").unwrap();
-        let earlier_still = root.path().join(".vsh_state.json.migrated.1");
+        let earlier_still = crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(".vsh_state.json.migrated.1");
         fs::write(&earlier_still, "one before that").unwrap();
 
         let state = reopen(&root);
@@ -3269,7 +3474,9 @@ mod tests {
             fs::read_to_string(&earlier_still).unwrap(),
             "one before that"
         );
-        let fresh = root.path().join(".vsh_state.json.migrated.2");
+        let fresh = crate::session_state::SessionState::directory_for(root.path())
+            .unwrap()
+            .join(".vsh_state.json.migrated.2");
         assert_eq!(fs::read_to_string(fresh).unwrap(), LEGACY_STATE);
     }
 
@@ -3447,7 +3654,7 @@ mod tests {
             undo_one(&mut state);
         }
 
-        let mut reloaded = reopen(&root);
+        let mut reloaded = restart(&root, &mut state);
         assert_eq!(reloaded.checked_undone_run(), 3..6);
         assert_undoable_matches_scan(&reloaded);
         undo_one(&mut reloaded);
@@ -3456,7 +3663,7 @@ mod tests {
 
         // A history that ends in a live operation has no such run.
         record(&mut reloaded, "b");
-        let mut again = reopen(&root);
+        let mut again = restart(&root, &mut reloaded);
         assert_eq!(again.checked_undone_run(), 0..0);
         assert_undoable_matches_scan(&again);
 
@@ -3477,7 +3684,7 @@ mod tests {
         state.begin_transaction("t").unwrap();
         let a = record(&mut state, "a");
 
-        let reloaded = reopen(&root);
+        let reloaded = restart(&root, &mut state);
         let txn = reloaded.active_transaction.as_ref().unwrap();
         assert_eq!(txn.operations, vec![a]);
     }

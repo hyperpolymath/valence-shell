@@ -375,6 +375,10 @@ impl FileStorage {
     }
 
     /// The open append handle, creating the file on first use.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "private journal file, never a command path"
+    )]
     fn handle(&mut self) -> io::Result<&mut fs::File> {
         if self.file.is_none() {
             let file = Self::options().append(true).create(true).open(&self.path)?;
@@ -393,6 +397,10 @@ impl FileStorage {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "owner-only journal and recovery files, outside command path mutation APIs"
+)]
 impl Storage for FileStorage {
     fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut file = match Self::options().read(true).open(&self.path) {

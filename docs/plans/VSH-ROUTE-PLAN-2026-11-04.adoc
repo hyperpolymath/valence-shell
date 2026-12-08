@@ -432,7 +432,29 @@ failure-injection test. Until then it is a known limit of #230.
 |*OD-67* |*Before any C3 code, a ruling says where the shell's state lives*
 (2026-12-07).
 |C4's store for old contents will live in the same place, and the choice may
-serve other tools of the estate. The options go to the owner with the selector.
+serve other tools of the estate. For the authorised C3 implementation
+(2026-12-08), use the standard per-user XDG state namespace:
+`$XDG_STATE_HOME/valence-shell/<sha256(canonical-root-bytes)>/`, falling back
+to `$HOME/.local/state` when XDG_STATE_HOME is absent, empty or relative.
+This retains the existing audit application's `valence-shell` namespace;
+it does not create a shared estate-wide service. Directories are owned by
+the invoking uid and mode 0700; state, binding and audit files are 0600.
+The root's device/inode binding prevents replay after path replacement.
+
+Take a non-blocking exclusive flock on the canonical root directory for
+the session lifetime. Only a filesystem which cannot lock directories may
+use the private per-root lock file; contention never selects a fallback.
+The directory lock coordinates the same root across XDG namespaces on
+supported Unix filesystems. The fallback only coordinates that namespace.
+An overlap registry for distinct ancestor/descendant roots (the larger G2
+contract) and non-Unix support remain open; C3 must not claim either.
+
+Protect the application state directory, its contents and ancestors by
+filesystem identity through the root capability, including aliases, for
+built-in mutation, redirection, undo, redo and obliteration. External
+programs retain the invoking user's filesystem permissions. Complete
+recovery copies must be scrubbed by recorded path; ambiguous or damaged
+copies block irreversible deletion until C5 supplies explicit recovery.
 |===
 
 '''''
@@ -1629,3 +1651,43 @@ hole (b). It is in `VSH-PRODUCT-REVIEW-2026-11-17.adoc`.
 * The owner ruled on its section 10 the same day: OD-42 to OD-45, in "Owner
   rulings (2026-11-17)" above. Hole (b) stays open until the change-set engine
   (OD-45).
+
+[[c3-result]]
+== C3 implementation evidence (2026-12-08)
+
+The separate C3 change implements OD-67's private per-root namespace and
+lifetime lock. Journal and RMO audit writes use that directory; legacy
+root-relative JSON history is copied, synced and checked before its source
+is archived. Pre-containment journals are refused with a new header domain
+rather than replayed under the new path interpretation. Existing directory
+entries are synced on every open, so retrying a failed creation does not
+skip the parent durability barrier (OD-66).
+
+Built-in mutations protect the application state namespace and its ancestors
+by device/inode identity, through the root capability. Undo and redo use the
+same protection. Complete rejected-tail, rewrite-temporary and migration
+copies are scrubbed only for the recorded path before obliteration proceeds.
+Unrelated recovery copies retain their bytes. A damaged or unrooted recovery
+copy refuses irreversible deletion and preserves the evidence for C5.
+
+Local Debian validation: the complete Rust regression run passed, including
+the simulated and physical journal crash matrices. All 12 ignored stress
+cases passed serially in 75.59 seconds with
+both roots and private state on tmpfs. On shared Linux runners, the 1,000-level creation budget is ten seconds, approved by the owner on 2026-12-08 after a 5.61-second measurement with the identity checks. The existing two-second undo budget, all correctness checks and the blocking 12-case suite are retained. Separate disk-backed tests passed for
+owner modes, two independent processes contending across state namespaces,
+root replacement, aliases, undo/redo protection and recovery-copy scrubbing. A separate hard-link control checks that a private journal alias, including an indirect symlink, is refused without changing its bytes.
+A failure-injection test verifies that a second attempt syncs directories
+left behind by a failed parent sync. Clippy passes for all targets and all
+features with warnings denied. Hosted CI and independent review remain
+landing requirements; these measurements do not establish macOS or Windows
+acceptance or a power-loss guarantee for hardware outside the crash model.
+
+The full Idris2 package builds with StateProtection included, using Idris2
+0.8.0. Its total theorems show ancestor/descendant and alias denial and
+preservation for admitted writes in the identity model. This is a model
+proof. Rust-to-Idris2 correspondence, directory-handle refinement, kernel
+locking, namespace races, FFI ownership and durability assumptions remain
+unproved. Creusot/Pearlite and Verus obligations are pending; no application
+verification result is claimed for either. The distinct-root overlap
+registry of G2, non-Unix operation, external-command isolation, C4's content
+store and C5's explicit damaged-state recovery remain open.

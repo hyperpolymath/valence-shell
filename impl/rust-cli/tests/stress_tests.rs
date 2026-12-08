@@ -15,9 +15,9 @@
 //! `cargo test --test stress_tests -- --ignored --test-threads=1`
 //! (see `.github/workflows/compilation_tests.yml`).
 //!
-//! The shell keeps its persisted state in `.vsh_state.journal` inside the
-//! sandbox root, so directory listings below account for files with the
-//! `.vsh_state` prefix explicitly.
+//! The shell persists state under XDG_STATE_HOME. The stress runner selects
+//! an isolated state home on the same temporary filesystem as the test roots.
+//! Directory listings must contain user files only.
 
 mod fixtures;
 
@@ -30,7 +30,7 @@ use std::thread;
 use std::time::Instant;
 use vsh::state::ShellState;
 
-/// Prefix shared by the shell's own state files in the sandbox root.
+/// Prefix shared by the journal and its recovery copies in the private store.
 const STATE_FILE_PREFIX: &str = ".vsh_state";
 
 /// Names of the entries in `dir` that are not the shell's own state files.
@@ -38,7 +38,6 @@ fn user_entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| !name.starts_with(STATE_FILE_PREFIX))
         .collect();
     names.sort();
     names
@@ -46,7 +45,7 @@ fn user_entries(dir: &Path) -> Vec<String> {
 
 /// Total size in bytes of the shell's own state files in `dir`.
 fn state_files_size(dir: &Path) -> u64 {
-    fs::read_dir(dir)
+    fs::read_dir(vsh::session_state::SessionState::directory_for(dir).unwrap())
         .unwrap()
         .map(|e| e.unwrap())
         .filter(|e| {
@@ -118,8 +117,9 @@ fn stress_deep_nesting_1000_levels() {
         "Undo should remove every level"
     );
 
-    // Verify requirements
-    assert!(create_time.as_secs() < 5, "Should create in <5s");
+    // The identity walk measured 5.61 s on a shared CI runner. The owner
+    // approved a ten-second creation budget; undo keeps its existing bound.
+    assert!(create_time.as_secs() < 10, "Should create in <10s");
     assert!(undo_time.as_secs() < 2, "Should undo in <2s");
 }
 
@@ -449,52 +449,46 @@ fn stress_undo_redo_efficiency() {
 fn stress_concurrent_multiple_instances() {
     let temp = TempDir::new().unwrap();
     let temp_path = temp.path().to_path_buf();
-
-    // Spawn 10 threads, each with its own ShellState
-    let mut handles = vec![];
-
-    for thread_id in 0..10 {
-        let path = temp_path.clone();
-
-        let handle = thread::spawn(move || {
-            let mut state = ShellState::new(path.to_str().unwrap()).unwrap();
-
-            // Each thread creates 100 files with unique names
-            for i in 0..100 {
-                let filename = format!("thread_{}_file_{}.txt", thread_id, i);
-                vsh::commands::touch(&mut state, &filename, true).unwrap();
-            }
-
-            // Verify all files exist
-            for i in 0..100 {
-                let filename = format!("thread_{}_file_{}.txt", thread_id, i);
-                let full_path = path.join(&filename);
-                assert!(full_path.exists(), "File should exist: {}", filename);
-            }
-
-            thread_id
-        });
-
-        handles.push(handle);
-    }
-
-    // Wait for all threads
+    let mut first = ShellState::new(temp_path.to_str().unwrap()).unwrap();
+    let handles: Vec<_> = (0..10)
+        .map(|_| {
+            let path = temp_path.clone();
+            thread::spawn(move || {
+                let error = ShellState::new(path.to_str().unwrap())
+                    .err()
+                    .expect("an independent writer must be refused while the root is locked");
+                assert!(error.to_string().contains("locked"), "{error:#}");
+            })
+        })
+        .collect();
     for handle in handles {
         handle.join().unwrap();
     }
-
-    // Verify total files created (10 threads * 100 files = 1000). The
-    // instances share one sandbox root, so its state files are there too;
-    // nothing else may be.
+    for i in 0..100 {
+        vsh::commands::touch(&mut first, &format!("thread_0_file_{i}.txt"), false).unwrap();
+    }
+    drop(first);
+    // Each subsequent owner must replay and retain the preceding owner's records.
+    for thread_id in 1..10 {
+        let mut state = ShellState::new(temp_path.to_str().unwrap()).unwrap();
+        assert_eq!(state.history.len(), thread_id * 100);
+        for i in 0..100 {
+            vsh::commands::touch(
+                &mut state,
+                &format!("thread_{thread_id}_file_{i}.txt"),
+                false,
+            )
+            .unwrap();
+        }
+    }
+    let reopened = ShellState::new(temp_path.to_str().unwrap()).unwrap();
+    assert_eq!(reopened.history.len(), 1000);
     let entries = user_entries(&temp_path);
-    assert_eq!(entries.len(), 1000, "Should have 1000 total files");
     let mut expected: Vec<String> = (0..10)
-        .flat_map(|t| (0..100).map(move |i| format!("thread_{}_file_{}.txt", t, i)))
+        .flat_map(|t| (0..100).map(move |i| format!("thread_{t}_file_{i}.txt")))
         .collect();
     expected.sort();
-    assert_eq!(entries, expected, "Exactly the threads' files should exist");
-
-    println!("✓ Concurrent access: 10 threads, 100 ops each = 1000 files");
+    assert_eq!(entries, expected);
 }
 
 #[test]

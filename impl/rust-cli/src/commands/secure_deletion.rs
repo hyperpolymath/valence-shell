@@ -100,7 +100,7 @@ fn append_rmo_entry(
     outcome: &str,
     error: Option<String>,
 ) -> Result<()> {
-    let log_path = state.session_root().join(".vsh-audit.log");
+    let log_path = state.audit_path();
     use crate::journal::{FileStorage, Storage};
     let mut log = FileStorage::new(log_path);
     let entry = crate::audit_log::AuditEntry::from_operation(op, outcome, error);
@@ -584,6 +584,7 @@ fn prepare_obliteration(state: &mut ShellState, op: &Operation, intent: &str) ->
         "Nothing was obliterated, because the history archive could not be rewritten without \
          the earlier contents of what was to be obliterated",
     )?;
+    state.scrub_sidecars(&op.path, op.id)?;
     let scrubbed = state.scrub_obliterated(&op.path, op.id);
     if let Err(e) = state.rewrite_journal() {
         // The file stays, so the history must still be able to undo what
