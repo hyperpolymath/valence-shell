@@ -717,13 +717,15 @@ mod tests {
         let expr = parse_arithmetic("42").unwrap();
         assert_eq!(expr, ArithExpr::Literal(42));
 
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
         assert_eq!(eval_arith(&expr, &state).unwrap(), 42);
     }
 
     #[test]
     fn test_arith_basic_ops() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("5 + 3").unwrap(), &state).unwrap(),
@@ -749,7 +751,8 @@ mod tests {
 
     #[test]
     fn test_arith_precedence() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("2 + 3 * 4").unwrap(), &state).unwrap(),
@@ -771,7 +774,8 @@ mod tests {
 
     #[test]
     fn test_arith_power_right_associative() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         // 2 ** 3 ** 2 = 2 ** (3 ** 2) = 2 ** 9 = 512
         assert_eq!(
@@ -782,7 +786,8 @@ mod tests {
 
     #[test]
     fn test_arith_comparison() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("5 > 3").unwrap(), &state).unwrap(),
@@ -812,7 +817,8 @@ mod tests {
 
     #[test]
     fn test_arith_logical() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("1 && 1").unwrap(), &state).unwrap(),
@@ -842,7 +848,8 @@ mod tests {
 
     #[test]
     fn test_arith_bitwise() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("5 & 3").unwrap(), &state).unwrap(),
@@ -872,7 +879,8 @@ mod tests {
 
     #[test]
     fn test_arith_variables() {
-        let mut state = ShellState::new("/tmp").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
         state.set_variable("x", "5");
         state.set_variable("y", "10");
 
@@ -888,7 +896,8 @@ mod tests {
 
     #[test]
     fn test_arith_undefined_variable() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         // Undefined variables should be treated as 0
         assert_eq!(
@@ -899,7 +908,8 @@ mod tests {
 
     #[test]
     fn test_arith_division_by_zero() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert!(eval_arith(&parse_arithmetic("5 / 0").unwrap(), &state).is_err());
         assert!(eval_arith(&parse_arithmetic("5 % 0").unwrap(), &state).is_err());
@@ -907,7 +917,8 @@ mod tests {
 
     #[test]
     fn test_arith_nested() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("((5 + 3) * 2) + 1").unwrap(), &state).unwrap(),
@@ -921,7 +932,8 @@ mod tests {
 
     #[test]
     fn test_arith_unary_minus() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("-5").unwrap(), &state).unwrap(),
@@ -939,7 +951,8 @@ mod tests {
 
     #[test]
     fn test_arith_whitespace() {
-        let state = ShellState::new("/tmp").unwrap();
+        let state =
+            ShellState::with_storage("/tmp", Box::new(crate::journal::SimStorage::new())).unwrap();
 
         assert_eq!(
             eval_arith(&parse_arithmetic("  5  +  3  ").unwrap(), &state).unwrap(),

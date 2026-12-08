@@ -100,11 +100,13 @@ fn append_rmo_entry(
     outcome: &str,
     error: Option<String>,
 ) -> Result<()> {
-    let log_path = state.session_root().join(".vsh-audit.log");
-    let log =
-        crate::audit_log::AuditLog::new(log_path, None).context("RMO audit log unavailable")?;
+    let log_path = state.audit_path();
+    use crate::journal::{FileStorage, Storage};
+    let mut log = FileStorage::new(log_path);
     let entry = crate::audit_log::AuditEntry::from_operation(op, outcome, error);
-    log.append(&entry).context("RMO audit entry not written")
+    log.append(entry.to_json_line()?.as_bytes())
+        .context("RMO audit entry not written")?;
+    log.sync().context("RMO audit entry not synced")
 }
 
 /// Record an obliteration that began and then failed.
@@ -119,12 +121,18 @@ fn record_failed_obliteration(
     state: &mut ShellState,
     op: Operation,
     outcome: &str,
-    error: &anyhow::Error,
-) {
+    error: anyhow::Error,
+) -> anyhow::Error {
     if let Err(e) = append_rmo_entry(state, &op, outcome, Some(format!("{error:#}"))) {
         eprintln!("warning: RMO audit outcome not written: {e:#}");
     }
-    state.record_rooted_operation(op);
+    match state.record_rooted_operation(op) {
+        Ok(()) => error,
+        Err(unsaved) => {
+            let both = format!("{error:#}; {unsaved}");
+            anyhow::Error::new(unsaved).context(both)
+        }
+    }
 }
 
 /// The regular file at `contained`, opened for overwriting, and its size.
@@ -518,15 +526,19 @@ fn obliterate_confirmed_by(
         println!("🔥 3-pass overwrite (random / zeros / 0xFF) + unlink...");
     }
     if let Err(e) = overwrite_and_unlink(state.root_dir(), &contained, file) {
-        record_failed_obliteration(state, op, "obliterate-failed", &e);
-        return Err(e);
+        return Err(record_failed_obliteration(
+            state,
+            op,
+            "obliterate-failed",
+            e,
+        ));
     }
 
     // Step 4: Record the outcome, and the irreversible operation (NO undo_data).
     if let Err(e) = append_rmo_residue(state, &op, "obliterated") {
         eprintln!("warning: RMO audit outcome not written: {e:#}");
     }
-    state.record_rooted_operation(op);
+    state.record_rooted_operation(op)?;
 
     // Output
     println!(
@@ -572,8 +584,9 @@ fn prepare_obliteration(state: &mut ShellState, op: &Operation, intent: &str) ->
         "Nothing was obliterated, because the history archive could not be rewritten without \
          the earlier contents of what was to be obliterated",
     )?;
+    state.scrub_sidecars(&op.path, op.id)?;
     let scrubbed = state.scrub_obliterated(&op.path, op.id);
-    if let Err(e) = state.save_history() {
+    if let Err(e) = state.rewrite_journal() {
         // The file stays, so the history must still be able to undo what
         // was done to it.
         state.restore_scrubbed(scrubbed);
@@ -752,15 +765,14 @@ pub fn obliterate_dir(
         &mut obliterated,
     ) {
         let outcome = format!("obliterate-dir-failed-after-{obliterated}-of-{file_count}-files");
-        record_failed_obliteration(state, op, &outcome, &e);
-        return Err(e);
+        return Err(record_failed_obliteration(state, op, &outcome, e));
     }
 
     // Record the outcome and the operation.
     if let Err(e) = append_rmo_residue(state, &op, "obliterated-dir") {
         eprintln!("warning: RMO audit outcome not written: {e:#}");
     }
-    state.record_rooted_operation(op);
+    state.record_rooted_operation(op)?;
 
     println!(
         "{} {} {}",

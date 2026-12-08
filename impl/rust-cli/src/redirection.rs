@@ -441,8 +441,14 @@ impl RedirectSetup {
         let setup = Self::setup(redirects, state)?;
         let outcome = body(&setup, state);
         let recorded = setup.record_for_undo(state);
-        let value = outcome?;
-        Ok((value, recorded?))
+        match (outcome, recorded) {
+            (Err(failed), Err(unsaved)) => {
+                let both = format!("{failed}; and for its redirection, {unsaved}");
+                Err(unsaved.context(both))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(value), Ok(ids)) => Ok((value, ids)),
+        }
     }
 
     /// A second handle on the file opened for the redirection at `index`
@@ -706,6 +712,7 @@ impl RedirectSetup {
         use crate::state::{Operation, OperationType};
 
         let mut recorded = Vec::new();
+        let mut unsaved = None;
         // Clone modifications to avoid moving out of Drop type
         for modification in self.modifications.clone() {
             let (op_type, path, undo_data) = match modification {
@@ -753,10 +760,15 @@ impl RedirectSetup {
             // `rooted_path`), so it must not be read against the working
             // directory a second time.
             recorded.push(op.id);
-            state.record_rooted_operation(op);
+            if let Err(e) = state.record_rooted_operation(op) {
+                unsaved.get_or_insert(e);
+            }
         }
 
-        Ok(recorded)
+        match unsaved {
+            Some(e) => Err(e.into()),
+            None => Ok(recorded),
+        }
     }
 }
 

@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Holes that are open today. See the module documentation.
-const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q"];
+const KNOWN_OPEN: &[&str] = &["b", "p"];
 
 /// Every hole this file tests.
 const ALL_HOLES: &[&str] = &[
@@ -420,7 +420,20 @@ fn hole_i_obliterate_refuses_when_it_cannot_record_the_audit_entry() {
     hole("i", || {
         let sandbox = Sandbox::new();
         fs::write(sandbox.root.join("f"), "DATA\n").unwrap();
-        fs::create_dir(sandbox.root.join(".vsh-audit.log")).unwrap();
+        sandbox.vsh("pwd");
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(
+            fs::canonicalize(&sandbox.root)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        ));
+        let state_dir = sandbox
+            .temp
+            .path()
+            .join("xdg-state/valence-shell")
+            .join(hash);
+        fs::create_dir(state_dir.join(".vsh-audit.log")).unwrap();
         sandbox.vsh("obliterate f --force");
         match fs::read(sandbox.root.join("f")) {
             Ok(bytes) if bytes == b"DATA\n" => Ok(()),
