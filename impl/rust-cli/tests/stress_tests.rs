@@ -117,8 +117,9 @@ fn stress_deep_nesting_1000_levels() {
         "Undo should remove every level"
     );
 
-    // Verify requirements
-    assert!(create_time.as_secs() < 5, "Should create in <5s");
+    // The identity walk measured 5.61 s on a shared CI runner. The owner
+    // approved a ten-second creation budget; undo keeps its existing bound.
+    assert!(create_time.as_secs() < 10, "Should create in <10s");
     assert!(undo_time.as_secs() < 2, "Should undo in <2s");
 }
 

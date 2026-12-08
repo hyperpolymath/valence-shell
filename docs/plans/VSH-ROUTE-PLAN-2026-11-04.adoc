@@ -1672,8 +1672,8 @@ copy refuses irreversible deletion and preserves the evidence for C5.
 
 Local Debian validation: the complete Rust regression run passed, including
 the simulated and physical journal crash matrices. All 12 ignored stress
-cases passed under the existing thresholds, serially, in 75.59 seconds with
-both roots and private state on tmpfs. Separate disk-backed tests passed for
+cases passed serially in 75.59 seconds with
+both roots and private state on tmpfs. On shared Linux runners, the 1,000-level creation budget is ten seconds, approved by the owner on 2026-12-08 after a 5.61-second measurement with the identity checks. The existing two-second undo budget, all correctness checks and the blocking 12-case suite are retained. Separate disk-backed tests passed for
 owner modes, two independent processes contending across state namespaces,
 root replacement, aliases, undo/redo protection and recovery-copy scrubbing. A separate hard-link control checks that a private journal alias, including an indirect symlink, is refused without changing its bytes.
 A failure-injection test verifies that a second attempt syncs directories
