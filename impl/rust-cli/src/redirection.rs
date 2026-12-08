@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -139,15 +139,16 @@ pub enum Redirection {
 ///
 /// Records how a file was changed by a redirection so the change can be
 /// reversed. Each variant stores the data needed for reversal.
+/// [`RedirectSetup::record_for_undo`] records it in the history, and
+/// `undo` reverses it from there, beneath the session root.
 ///
 /// # Examples
-/// ```no_run
+/// ```
 /// use vsh::redirection::FileModification;
-/// use std::path::PathBuf;
+/// use std::path::{Path, PathBuf};
 ///
 /// let mod_op = FileModification::Created { path: PathBuf::from("new.txt") };
-/// mod_op.reverse()?;  // Deletes the created file
-/// # Ok::<(), anyhow::Error>(())
+/// assert_eq!(mod_op.path(), Path::new("new.txt"));
 /// ```
 #[derive(Debug, Clone)]
 pub enum FileModification {
@@ -172,41 +173,6 @@ impl FileModification {
             FileModification::Truncated { path, .. } => path,
             FileModification::Appended { path, .. } => path,
         }
-    }
-
-    /// Reverse this file modification (for undo)
-    pub fn reverse(&self) -> Result<()> {
-        match self {
-            FileModification::Created { path } => {
-                fs::remove_file(path).with_context(|| {
-                    format!("Failed to remove created file: {}", path.display())
-                })?;
-            }
-
-            FileModification::Truncated {
-                path,
-                original_content,
-            } => {
-                fs::write(path, original_content).with_context(|| {
-                    format!("Failed to restore truncated file: {}", path.display())
-                })?;
-            }
-
-            FileModification::Appended {
-                path,
-                original_size,
-            } => {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .with_context(|| format!("Failed to open appended file: {}", path.display()))?;
-
-                file.set_len(*original_size).with_context(|| {
-                    format!("Failed to truncate appended file: {}", path.display())
-                })?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1183,75 +1149,6 @@ mod tests {
         if let FileModification::Appended { original_size, .. } = &setup.modifications[0] {
             assert_eq!(*original_size, 8); // "original" = 8 bytes
         }
-    }
-
-    #[test]
-    fn test_file_modification_reverse_created() {
-        let temp = TempDir::new().unwrap();
-        let file_path = temp.path().join("created.txt");
-
-        // Create file
-        fs::write(&file_path, b"test").unwrap();
-        assert!(file_path.exists());
-
-        // Reverse (delete)
-        let modification = FileModification::Created {
-            path: file_path.clone(),
-        };
-        modification.reverse().unwrap();
-
-        assert!(!file_path.exists());
-    }
-
-    #[test]
-    fn test_file_modification_reverse_truncated() {
-        let temp = TempDir::new().unwrap();
-        let file_path = temp.path().join("truncated.txt");
-
-        // Create with original content
-        fs::write(&file_path, b"original").unwrap();
-
-        // Simulate truncation
-        fs::write(&file_path, b"new").unwrap();
-
-        // Reverse (restore original)
-        let modification = FileModification::Truncated {
-            path: file_path.clone(),
-            original_content: b"original".to_vec(),
-        };
-        modification.reverse().unwrap();
-
-        let restored = fs::read(&file_path).unwrap();
-        assert_eq!(restored, b"original");
-    }
-
-    #[test]
-    fn test_file_modification_reverse_appended() {
-        let temp = TempDir::new().unwrap();
-        let file_path = temp.path().join("appended.txt");
-
-        // Create original file
-        fs::write(&file_path, b"original").unwrap();
-        let original_size = 8;
-
-        // Simulate append
-        let mut file = OpenOptions::new().append(true).open(&file_path).unwrap();
-        file.write_all(b" appended").unwrap();
-        drop(file);
-
-        // Verify appended
-        let content = fs::read_to_string(&file_path).unwrap();
-        assert_eq!(content, "original appended");
-
-        // Reverse (truncate to original size)
-        let modification = FileModification::Appended {
-            path: file_path.clone(),
-            original_size,
-        };
-        modification.reverse().unwrap();
-
-        let restored = fs::read_to_string(&file_path).unwrap();
-        assert_eq!(restored, "original");
     }
 
     /// The file a test's redirection was opened on: its device and inode.

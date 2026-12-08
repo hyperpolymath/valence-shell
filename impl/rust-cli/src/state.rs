@@ -414,6 +414,10 @@ impl ShellState {
     }
 
     /// Create new shell state with given root
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "creates the session root itself, by its path: there is no handle on it until it exists"
+    )]
     pub fn new(root: &str) -> Result<Self> {
         let root_path = PathBuf::from(root);
 
@@ -556,6 +560,10 @@ impl ShellState {
     /// Archive operations to disk for later reference
     ///
     /// Saves operations as JSON lines to the archive file
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the shell's own history archive, at the path the configuration gives (none by default)"
+    )]
     fn archive_operations(&self, operations: &[Operation], archive_path: &PathBuf) -> Result<()> {
         use std::io::Write;
 
@@ -1070,6 +1078,10 @@ impl ShellState {
         })
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the shell's own history, by its path in the session root: hole q, closed when C3 moves it out of the tree (OD-57)"
+    )]
     fn save(&self) -> Result<()> {
         fs::write(&self.state_file, self.serialized()?)?;
         Ok(())
@@ -1088,6 +1100,10 @@ impl ShellState {
     }
 
     /// Load state from file
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "sets aside the shell's own old history, by its path in the session root: hole q, closed by C3 (OD-57)"
+    )]
     fn load(&mut self) -> Result<()> {
         if !self.state_file.exists() {
             return Ok(());
@@ -1499,6 +1515,10 @@ fn normalise_within(root: &Path, raw: &Path) -> PathBuf {
 /// is not followed and nothing elsewhere is written through it. The new
 /// file is synced and renamed over `path`, and the directory is synced so
 /// that the rename is kept.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the shell's own history, by its path in the session root: hole q, closed when C3 moves it out of the tree (OD-57)"
+)]
 fn replace_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};

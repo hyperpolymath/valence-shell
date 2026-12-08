@@ -14,6 +14,20 @@ use crate::proof_refs;
 use crate::state::{Operation, OperationType, ShellState};
 use crate::verification;
 
+/// Like [`Context::context`], but the message keeps its cause. The shell
+/// prints only the outermost message of an error, and a change refused
+/// beneath the session root has to say why ("a path led outside of the
+/// filesystem").
+trait ContextWithCause<T> {
+    fn context_with_cause(self, context: &str) -> Result<T>;
+}
+
+impl<T, E: Into<anyhow::Error>> ContextWithCause<T> for std::result::Result<T, E> {
+    fn context_with_cause(self, context: &str) -> Result<T> {
+        self.map_err(|e| anyhow::anyhow!("{context}: {:#}", e.into()))
+    }
+}
+
 /// The target of a symbolic link as the bytes an operation record stores.
 ///
 /// On Unix a link target is a string of bytes and need not be text, so the
@@ -175,24 +189,36 @@ pub fn mkdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn rmdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
-    let full_path = state.resolve_path(path);
-
     // Runtime check of the Lean 4 precondition (see verification.rs)
     verification::verify_rmdir(state.root(), &state.rooted(path))?;
 
-    // Check preconditions
-    if !full_path.exists() {
-        anyhow::bail!("Path does not exist (ENOENT)");
-    }
-    if !full_path.is_dir() {
+    // Check preconditions, and remove, beneath the session root. The
+    // directory itself is not followed if it is a link: `rmdir` of a link
+    // removes nothing, as rmdir(2) does.
+    let contained = state.contained(path)?;
+    let root = state.root_dir();
+    let named = match root.symlink_metadata(&contained) {
+        Ok(named) => named,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Path does not exist (ENOENT)")
+        }
+        Err(e) => return Err(e).context_with_cause("rmdir failed"),
+    };
+    if !named.is_dir() {
         anyhow::bail!("Path is not a directory (ENOTDIR)");
     }
-    if fs::read_dir(&full_path)?.next().is_some() {
+    if root
+        .read_dir(&contained)
+        .context_with_cause("rmdir failed")?
+        .next()
+        .is_some()
+    {
         anyhow::bail!("Directory is not empty (ENOTEMPTY)");
     }
 
     // Execute
-    fs::remove_dir(&full_path).context("rmdir failed")?;
+    root.remove_dir(&contained)
+        .context_with_cause("rmdir failed")?;
 
     // Record
     let op = Operation::new(OperationType::Rmdir, path.to_string(), None);
@@ -549,8 +575,11 @@ pub fn cp(state: &mut ShellState, src: &str, dst: &str, verbose: bool) -> Result
         anyhow::bail!("Parent of destination does not exist (ENOENT)");
     }
 
-    // Execute operation
-    fs::copy(&src_path, &dst_path).context("cp failed")?;
+    // Execute operation. The copy is created beneath the session root, and
+    // only if nothing has the name; the source is read where it is.
+    let contained = state.contained(dst)?;
+    crate::in_root::copy_into(&src_path, state.root_dir(), &contained)
+        .context_with_cause("cp failed")?;
 
     // Record in history: path = dst, undo_data = src path for reference
     // Undo = delete the destination file
@@ -706,9 +735,14 @@ pub fn symlink(state: &mut ShellState, target: &str, link: &str, verbose: bool) 
         anyhow::bail!("Parent of link does not exist (ENOENT)");
     }
 
-    // Execute operation
+    // Execute operation, beneath the session root. The target is the
+    // link's content, kept as given; only where the link is made is
+    // checked.
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &link_path).context("ln -s failed")?;
+    state
+        .root_dir()
+        .symlink_contents(target, state.contained(link)?)
+        .context_with_cause("ln -s failed")?;
 
     #[cfg(not(unix))]
     anyhow::bail!("Symbolic links not supported on this platform");
@@ -744,20 +778,15 @@ pub fn symlink(state: &mut ShellState, target: &str, link: &str, verbose: bool) 
 /// # Proof Reference
 /// PermissionOperations.lean: chmod_reversible
 pub fn chmod(state: &mut ShellState, mode_str: &str, path: &str, verbose: bool) -> Result<()> {
-    let file_path = state.resolve_path(path);
-
-    if !file_path.exists() && file_path.symlink_metadata().is_err() {
-        anyhow::bail!("chmod: cannot access '{}': No such file or directory", path);
-    }
+    // The file that `path` names, beneath the session root. Its mode is
+    // read for undo and changed on that same file: through a link inside
+    // the root, the file the link names.
+    let file = crate::in_root::Resolved::open(state.root_dir(), &state.contained(path)?)
+        .context_with_cause("chmod")?;
 
     // Capture current permissions for undo
     #[cfg(unix)]
-    let old_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata =
-            fs::symlink_metadata(&file_path).context("chmod: failed to read metadata")?;
-        metadata.permissions().mode()
-    };
+    let old_mode = file.mode();
     #[cfg(not(unix))]
     let old_mode: u32 = 0;
 
@@ -767,11 +796,7 @@ pub fn chmod(state: &mut ShellState, mode_str: &str, path: &str, verbose: bool) 
 
     // Apply permissions
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(new_mode);
-        fs::set_permissions(&file_path, perms).context("chmod failed")?;
-    }
+    file.set_mode(new_mode).context_with_cause("chmod failed")?;
     #[cfg(not(unix))]
     anyhow::bail!("chmod not supported on this platform");
 
@@ -900,24 +925,21 @@ fn parse_chmod_mode(mode_str: &str, current_mode: u32) -> Result<u32> {
 /// PermissionOperations.lean: chown_reversible
 #[cfg(unix)]
 pub fn chown(state: &mut ShellState, owner_str: &str, path: &str, verbose: bool) -> Result<()> {
-    let file_path = state.resolve_path(path);
-
-    if !file_path.exists() && file_path.symlink_metadata().is_err() {
-        anyhow::bail!("chown: cannot access '{}': No such file or directory", path);
-    }
+    // The file that `path` names, beneath the session root. Its owner is
+    // read for undo and changed on that same file: through a link inside
+    // the root, the file the link names.
+    let file = crate::in_root::Resolved::open(state.root_dir(), &state.contained(path)?)
+        .context_with_cause("chown")?;
 
     // Capture current ownership for undo
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(&file_path).context("chown: failed to read metadata")?;
-    let old_uid = metadata.uid();
-    let old_gid = metadata.gid();
+    let (old_uid, old_gid) = file.owner();
 
     // Parse owner[:group]
     let (new_uid, new_gid) = parse_chown_spec(owner_str, old_uid, old_gid)?;
 
-    // Apply ownership via libc
-    std::os::unix::fs::chown(&file_path, Some(new_uid), Some(new_gid))
-        .map_err(|e| anyhow::anyhow!("chown failed: {}", e))?;
+    // Apply ownership
+    file.set_owner(new_uid, new_gid)
+        .context_with_cause("chown failed")?;
 
     // Record operation with old uid:gid for undo
     let undo_str = format!("{}:{}", old_uid, old_gid);
@@ -1080,17 +1102,30 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         };
 
         let path = state.resolve_op_path(&op.path);
+        // The recorded path beneath the session root. Every change below
+        // goes through the handle on the root: a directory in the path that
+        // has been replaced by a link out of the root since is refused.
+        let in_root = state.contained_abs(&path)?;
 
         // Execute inverse operation
         match inverse_type {
             OperationType::Rmdir => {
-                fs::remove_dir(&path).context("Undo mkdir failed")?;
+                state
+                    .root_dir()
+                    .remove_dir(&in_root)
+                    .context_with_cause("Undo mkdir failed")?;
             }
             OperationType::Mkdir => {
-                fs::create_dir(&path).context("Undo rmdir failed")?;
+                state
+                    .root_dir()
+                    .create_dir(&in_root)
+                    .context_with_cause("Undo rmdir failed")?;
             }
             OperationType::DeleteFile => {
-                fs::remove_file(&path).context("Undo touch failed")?;
+                state
+                    .root_dir()
+                    .remove_file(&in_root)
+                    .context_with_cause("Undo touch failed")?;
             }
             OperationType::CreateFile => {
                 // A record with no content cannot put the file back. An
@@ -1118,13 +1153,14 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 let original_size =
                     u64::from_le_bytes(size_bytes[..8].try_into().context("Invalid size data")?);
 
-                use std::fs::OpenOptions;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .context("Failed to open file for truncation")?;
+                // Checked as a redirection's target is: a regular file with
+                // no other name, whose other names could lie outside the
+                // session root.
+                let file =
+                    crate::redirection::open_checked_target(state.root_dir(), &in_root, &path)
+                        .context_with_cause("Failed to open file for truncation")?;
                 file.set_len(original_size)
-                    .context("Undo append (truncate) failed")?;
+                    .context_with_cause("Undo append (truncate) failed")?;
             }
             OperationType::Move => {
                 // Undo move = move it back (dst -> src)
@@ -1132,13 +1168,19 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 if parts.len() != 2 {
                     anyhow::bail!("Invalid move operation record");
                 }
-                let src_path = state.resolve_op_path(parts[0]);
-                let dst_path = state.resolve_op_path(parts[1]);
-                fs::rename(&dst_path, &src_path).context("Undo mv failed")?;
+                let src = state.contained_abs(&state.resolve_op_path(parts[0]))?;
+                let dst = state.contained_abs(&state.resolve_op_path(parts[1]))?;
+                state
+                    .root_dir()
+                    .rename(&dst, state.root_dir(), &src)
+                    .context_with_cause("Undo mv failed")?;
             }
             OperationType::Unlink => {
                 // Undo symlink = remove the symlink
-                fs::remove_file(&path).context("Undo ln -s failed")?;
+                state
+                    .root_dir()
+                    .remove_file(&in_root)
+                    .context_with_cause("Undo ln -s failed")?;
             }
             OperationType::Symlink => {
                 // Undo unlink = re-create the symlink
@@ -1148,8 +1190,10 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                     .map(|d| link_target_from_bytes(d))
                     .context("Missing symlink target for undo")?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &path)
-                    .context("Undo unlink (re-create symlink) failed")?;
+                state
+                    .root_dir()
+                    .symlink_contents(&target, &in_root)
+                    .context_with_cause("Undo unlink (re-create symlink) failed")?;
                 #[cfg(not(unix))]
                 anyhow::bail!("Symbolic links not supported on this platform");
             }
@@ -1190,11 +1234,11 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 let old_mode =
                     u32::from_le_bytes(mode_bytes[..4].try_into().context("Invalid mode data")?);
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = fs::Permissions::from_mode(old_mode);
-                    fs::set_permissions(&path, perms).context("Undo chmod failed")?;
-                }
+                crate::in_root::Resolved::open(state.root_dir(), &in_root)
+                    .and_then(|file| file.set_mode(old_mode))
+                    .context_with_cause("Undo chmod failed")?;
+                #[cfg(not(unix))]
+                let _ = old_mode;
             }
             OperationType::Chown => {
                 // Undo chown = restore previous uid:gid from undo_data
@@ -1208,8 +1252,9 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                     let parts: Vec<&str> = uid_gid_str.splitn(2, ':').collect();
                     let uid: u32 = parts[0].parse().context("Invalid uid")?;
                     let gid: u32 = parts[1].parse().context("Invalid gid")?;
-                    std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-                        .map_err(|e| anyhow::anyhow!("Undo chown failed: {}", e))?;
+                    crate::in_root::Resolved::open(state.root_dir(), &in_root)
+                        .and_then(|file| file.set_owner(uid, gid))
+                        .context_with_cause("Undo chown failed")?;
                 }
             }
             OperationType::FileTruncated | OperationType::CopyFile => {
@@ -1299,13 +1344,28 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         // Re-execute the original operation
         match op.op_type {
             OperationType::Mkdir => {
-                fs::create_dir(&path).context("Redo mkdir failed")?;
+                state
+                    .root_dir()
+                    .create_dir(state.contained_abs(&path)?)
+                    .context_with_cause("Redo mkdir failed")?;
             }
             OperationType::Rmdir => {
-                fs::remove_dir(&path).context("Redo rmdir failed")?;
+                state
+                    .root_dir()
+                    .remove_dir(state.contained_abs(&path)?)
+                    .context_with_cause("Redo rmdir failed")?;
             }
             OperationType::CreateFile => {
-                fs::write(&path, "").context("Redo touch failed")?;
+                // As `touch` does it: beneath the session root, and only if
+                // nothing has the name. Writing an empty file emptied what
+                // had the name since, through a hard link included.
+                state
+                    .root_dir()
+                    .open_with(
+                        state.contained_abs(&path)?,
+                        cap_std::fs::OpenOptions::new().write(true).create_new(true),
+                    )
+                    .context_with_cause("Redo touch failed")?;
             }
             OperationType::DeleteFile => {
                 // As `rm` does it: beneath the session root, and keeping
@@ -1346,7 +1406,12 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                     .context("Missing source path for redo cp")?;
                 // The source is recorded relative to the session root.
                 let src_path = state.resolve_op_path(&src);
-                fs::copy(&src_path, &path).context("Redo cp failed")?;
+                crate::in_root::copy_into(
+                    &src_path,
+                    state.root_dir(),
+                    &state.contained_abs(&path)?,
+                )
+                .context_with_cause("Redo cp failed")?;
             }
             OperationType::Move => {
                 // Redo move: move src -> dst again
@@ -1354,9 +1419,12 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 if parts.len() != 2 {
                     anyhow::bail!("Invalid move operation record for redo");
                 }
-                let src_path = state.resolve_op_path(parts[0]);
-                let dst_path = state.resolve_op_path(parts[1]);
-                fs::rename(&src_path, &dst_path).context("Redo mv failed")?;
+                let src = state.contained_abs(&state.resolve_op_path(parts[0]))?;
+                let dst = state.contained_abs(&state.resolve_op_path(parts[1]))?;
+                state
+                    .root_dir()
+                    .rename(&src, state.root_dir(), &dst)
+                    .context_with_cause("Redo mv failed")?;
             }
             OperationType::Symlink => {
                 // Redo symlink: create symlink again
@@ -1366,13 +1434,19 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                     .map(|d| link_target_from_bytes(d))
                     .context("Missing symlink target for redo")?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &path).context("Redo ln -s failed")?;
+                state
+                    .root_dir()
+                    .symlink_contents(&target, state.contained_abs(&path)?)
+                    .context_with_cause("Redo ln -s failed")?;
                 #[cfg(not(unix))]
                 anyhow::bail!("Symbolic links not supported on this platform");
             }
             OperationType::Unlink => {
                 // Redo unlink: remove the symlink again
-                fs::remove_file(&path).context("Redo unlink failed")?;
+                state
+                    .root_dir()
+                    .remove_file(state.contained_abs(&path)?)
+                    .context_with_cause("Redo unlink failed")?;
             }
             OperationType::SetVariable => {
                 // Redo set: re-apply the variable value
@@ -1634,12 +1708,23 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
         if let Some(inverse_type) = op.op_type.inverse() {
             let path = state.resolve_op_path(&op.path);
 
+            // Every change below goes through the handle on the session
+            // root: a directory in the path that has been replaced by a link
+            // out of the root since is refused.
+            let root = state.root_dir();
             let result = match inverse_type {
-                OperationType::Rmdir => fs::remove_dir(&path).context("Failed to remove directory"),
-                OperationType::Mkdir => fs::create_dir(&path).context("Failed to create directory"),
-                OperationType::DeleteFile => {
-                    fs::remove_file(&path).context("Failed to remove file")
-                }
+                OperationType::Rmdir => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.remove_dir(in_root)?))
+                    .context_with_cause("Failed to remove directory"),
+                OperationType::Mkdir => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.create_dir(in_root)?))
+                    .context_with_cause("Failed to create directory"),
+                OperationType::DeleteFile => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.remove_file(in_root)?))
+                    .context_with_cause("Failed to remove file"),
                 OperationType::CreateFile => op
                     .undo_data
                     .as_deref()
@@ -1661,12 +1746,15 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                     if let Some(size_bytes) = op.undo_data.as_ref() {
                         if let Ok(size_array) = size_bytes[..8].try_into() {
                             let original_size = u64::from_le_bytes(size_array);
-                            use std::fs::OpenOptions;
-                            OpenOptions::new()
-                                .write(true)
-                                .open(&path)
-                                .and_then(|file| file.set_len(original_size))
-                                .context("Failed to truncate file")
+                            // Checked as a redirection's target is: a
+                            // regular file with no other name.
+                            state
+                                .contained_abs(&path)
+                                .and_then(|in_root| {
+                                    crate::redirection::open_checked_target(root, &in_root, &path)
+                                })
+                                .and_then(|file| Ok(file.set_len(original_size)?))
+                                .context_with_cause("Failed to truncate file")
                         } else {
                             Err(anyhow::anyhow!("Invalid size data in undo_data"))
                         }
@@ -1678,16 +1766,21 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                     // Rollback move: move it back (dst -> src)
                     let parts: Vec<&str> = op.path.splitn(2, '\0').collect();
                     if parts.len() == 2 {
-                        let src_path = state.resolve_op_path(parts[0]);
-                        let dst_path = state.resolve_op_path(parts[1]);
-                        fs::rename(&dst_path, &src_path).context("Failed to undo move")
+                        let src = state.contained_abs(&state.resolve_op_path(parts[0]));
+                        let dst = state.contained_abs(&state.resolve_op_path(parts[1]));
+                        src.and_then(|src| Ok((src, dst?)))
+                            .and_then(|(src, dst)| Ok(root.rename(dst, root, src)?))
+                            .context_with_cause("Failed to undo move")
                     } else {
                         Err(anyhow::anyhow!("Invalid move operation record"))
                     }
                 }
                 OperationType::Unlink => {
                     // Rollback symlink: remove the symlink
-                    fs::remove_file(&path).context("Failed to remove symlink")
+                    state
+                        .contained_abs(&path)
+                        .and_then(|in_root| Ok(root.remove_file(in_root)?))
+                        .context_with_cause("Failed to remove symlink")
                 }
                 OperationType::Symlink => {
                     // Rollback unlink: re-create the symlink
@@ -1695,8 +1788,10 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                         let target = link_target_from_bytes(target_bytes);
                         #[cfg(unix)]
                         {
-                            std::os::unix::fs::symlink(&target, &path)
-                                .context("Failed to re-create symlink")
+                            state
+                                .contained_abs(&path)
+                                .and_then(|in_root| Ok(root.symlink_contents(&target, in_root)?))
+                                .context_with_cause("Failed to re-create symlink")
                         }
                         #[cfg(not(unix))]
                         {
@@ -1745,10 +1840,13 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                             let old_mode = u32::from_le_bytes(bytes);
                             #[cfg(unix)]
                             {
-                                use std::os::unix::fs::PermissionsExt;
-                                let perms = fs::Permissions::from_mode(old_mode);
-                                fs::set_permissions(&path, perms)
-                                    .context("Failed to restore permissions")
+                                state
+                                    .contained_abs(&path)
+                                    .and_then(|in_root| {
+                                        crate::in_root::Resolved::open(root, &in_root)
+                                    })
+                                    .and_then(|file| file.set_mode(old_mode))
+                                    .context_with_cause("Failed to restore permissions")
                             }
                             #[cfg(not(unix))]
                             Ok(())
@@ -1769,9 +1867,13 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                             {
                                 let uid: u32 = parts[0].parse().context("Invalid uid")?;
                                 let gid: u32 = parts[1].parse().context("Invalid gid")?;
-                                std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(|e| {
-                                    anyhow::anyhow!("Failed to restore ownership: {}", e)
-                                })
+                                state
+                                    .contained_abs(&path)
+                                    .and_then(|in_root| {
+                                        crate::in_root::Resolved::open(root, &in_root)
+                                    })
+                                    .and_then(|file| file.set_owner(uid, gid))
+                                    .context_with_cause("Failed to restore ownership")
                             }
                             #[cfg(not(unix))]
                             Ok(())

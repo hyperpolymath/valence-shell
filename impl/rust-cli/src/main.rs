@@ -19,6 +19,10 @@
 //!
 //! Author: Jonathan D.A. Jewell
 
+// No file is changed by its path outside the places that say why (see
+// `clippy.toml`).
+#![deny(clippy::disallowed_methods)]
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;

@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# Functions that create, change or remove a file by its path. A path is
+# resolved by the kernel from wherever it starts, through every symbolic
+# link in it, so a change made this way can land outside the session root.
+# The shell changes files in the session root through the handle on the root
+# (`ShellState::root_dir`, and `src/in_root.rs` for what the handle does not
+# offer), which refuses a path that leads out of the root.
+#
+# The lint is denied in the library and the binary (`src/lib.rs`,
+# `src/main.rs`) and allowed in tests and benchmarks (`Cargo.toml`,
+# `[lints.clippy]`). The shell's own files outside the session root (its
+# history, its audit log, the FIFOs of process substitution) are written by
+# path, each where an `#[allow]` says why.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "writes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::create_dir", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::create_dir_all", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::DirBuilder::create", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::remove_file", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::remove_dir", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::remove_dir_all", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::rename", reason = "moves by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::copy", reason = "copies to a path; in the session root, use in_root::copy_into" },
+    { path = "std::fs::hard_link", reason = "links by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::soft_link", reason = "links by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::set_permissions", reason = "changes a mode by path, following links; in the session root, use in_root::Resolved" },
+    { path = "std::fs::File::create", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::File::create_new", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::OpenOptions::write", reason = "opens by path for writing; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::OpenOptions::append", reason = "opens by path for writing; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::OpenOptions::truncate", reason = "opens by path for writing; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::OpenOptions::create", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::fs::OpenOptions::create_new", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::os::unix::fs::symlink", reason = "links by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "std::os::unix::fs::chown", reason = "changes an owner by path, following links; in the session root, use in_root::Resolved" },
+    { path = "std::os::unix::fs::lchown", reason = "changes an owner by path; in the session root, use in_root::Resolved" },
+    { path = "nix::unistd::unlink", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::unlinkat", reason = "removes by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::symlinkat", reason = "links by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::linkat", reason = "links by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::mkdir", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::mkfifo", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "nix::unistd::chown", reason = "changes an owner by path, following links; in the session root, use in_root::Resolved" },
+    { path = "nix::unistd::fchownat", reason = "changes an owner by a path that may start anywhere; use in_root::Resolved" },
+    { path = "nix::unistd::truncate", reason = "truncates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "nix::sys::stat::fchmodat", reason = "changes a mode by a path that may start anywhere; use in_root::Resolved" },
+    { path = "nix::sys::stat::mknod", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "nix::fcntl::renameat", reason = "moves by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::unlink", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::unlinkat", reason = "removes by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::rmdir", reason = "removes by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::rename", reason = "moves by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::renameat", reason = "moves by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::mkdir", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::mkdirat", reason = "creates by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::symlink", reason = "links by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::symlinkat", reason = "links by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::link", reason = "links by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::linkat", reason = "links by a path that may start anywhere; use the handle (ShellState::root_dir)" },
+    { path = "libc::chmod", reason = "changes a mode by path, following links; in the session root, use in_root::Resolved" },
+    { path = "libc::fchmodat", reason = "changes a mode by a path that may start anywhere; use in_root::Resolved" },
+    { path = "libc::chown", reason = "changes an owner by path, following links; in the session root, use in_root::Resolved" },
+    { path = "libc::lchown", reason = "changes an owner by path; in the session root, use in_root::Resolved" },
+    { path = "libc::fchownat", reason = "changes an owner by a path that may start anywhere; use in_root::Resolved" },
+    { path = "libc::truncate", reason = "truncates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::creat", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::open", reason = "opens by path, for writing too; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::openat", reason = "opens by a path that may start anywhere, for writing too; use the handle (ShellState::root_dir)" },
+    { path = "libc::mkfifo", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+    { path = "libc::mknod", reason = "creates by path; in the session root, use the handle (ShellState::root_dir)" },
+]
