@@ -399,7 +399,7 @@ impl Command {
                     let target = if let Some(ref p) = expanded_path {
                         state.resolve_path(p)
                     } else {
-                        state.root.clone()
+                        state.cwd().to_path_buf()
                     };
 
                     if !target.is_dir() {
@@ -425,7 +425,7 @@ impl Command {
                         let target = if let Some(ref p) = expanded_path {
                             s.resolve_path(p)
                         } else {
-                            s.root.clone()
+                            s.cwd().to_path_buf()
                         };
 
                         if !target.is_dir() {
@@ -451,10 +451,10 @@ impl Command {
 
             Command::Pwd { redirects } => {
                 if redirects.is_empty() {
-                    println!("{}", state.root.display());
+                    println!("{}", state.cwd().display());
                 } else {
                     redirection::capture_and_redirect(redirects, state, |s| {
-                        println!("{}", s.root.display());
+                        println!("{}", s.cwd().display());
                         Ok(())
                     })?;
                 }
@@ -487,18 +487,29 @@ impl Command {
                             }
                         }
                     } else if p.starts_with('/') {
-                        // Absolute path (also handles expanded ~/... since
-                        // tilde expansion in expand_variables already turned
-                        // ~/path into /home/user/path)
-                        PathBuf::from(p)
+                        // A path that starts with `/`. If it names a real
+                        // directory inside the session root (as `pwd` prints,
+                        // or as `~/...` expands to), use it. Otherwise read it
+                        // as relative to the session root, as every other
+                        // command does.
+                        let literal = PathBuf::from(p);
+                        let inside = std::fs::canonicalize(&literal)
+                            .map(|real| real.starts_with(state.session_root()))
+                            .unwrap_or(false);
+                        if inside {
+                            literal
+                        } else {
+                            state.resolve_path(p)
+                        }
                     } else {
-                        // Relative to current directory
-                        state.root.join(p)
+                        // Relative to the working directory
+                        state.resolve_path(p)
                     }
                 } else {
-                    // cd with no args goes to home
-                    dirs::home_dir()
-                        .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?
+                    // `cd` with no argument goes to the session root: the
+                    // shell is confined to it, and the home directory is
+                    // normally outside.
+                    state.session_root().to_path_buf()
                 };
 
                 if !target.exists() {
@@ -509,14 +520,19 @@ impl Command {
                     anyhow::bail!("cd: {}: Not a directory", target.display());
                 }
 
-                // Store current directory as previous before changing
-                state.previous_dir = Some(state.root.clone());
+                // Confine the working directory to the session root. This
+                // resolves symbolic links first, so a link that leads out of
+                // the root is refused too.
+                let previous = state.cwd().to_path_buf();
+                state.set_cwd(&target)?;
 
-                // Change the shell's working directory
-                std::env::set_current_dir(&target)?;
-
-                // Update state root to track current directory
-                state.root = std::fs::canonicalize(target)?;
+                // Change the process's working directory, for external
+                // commands. If that fails, the shell's own stays put.
+                if let Err(e) = std::env::set_current_dir(state.cwd()) {
+                    state.set_cwd(&previous)?;
+                    return Err(e.into());
+                }
+                state.previous_dir = Some(previous);
 
                 Ok(ExecutionResult::Success)
             }
@@ -615,7 +631,11 @@ impl Command {
                 // double-lookup plus expect shape could panic and duplicated
                 // the lookup.
                 if let Some(func_def) = state.functions.get(&expanded_program).cloned() {
-                    let result = execute_function_call(&func_def, &expansion.lossy_fields(), state);
+                    // The commands of the body may open `/dev/fd/N`.
+                    let result =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            execute_function_call(&func_def, &expansion.lossy_fields(), state)
+                        });
                     expansion.cleanup();
                     return result;
                 }
@@ -624,20 +644,25 @@ impl Command {
 
                 // Execute main command
                 if *background {
-                    // Background execution
-                    match external::execute_external_background(
-                        &expanded_program,
-                        expanded_args,
-                        redirects,
-                        state,
-                    ) {
-                        // The job may open a FIFO later: the job table keeps
-                        // the substitutions and releases them when it reaps
-                        // the job.
+                    // Background execution. The job inherits the pipe ends
+                    // of its substitutions.
+                    let started =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            external::execute_external_background(
+                                &expanded_program,
+                                expanded_args,
+                                redirects,
+                                state,
+                            )
+                        });
+                    match started {
+                        // The job holds its own copy of each pipe end, and may
+                        // open a FIFO later: the job table closes the shell's
+                        // copies and reaps the children when it reaps the job.
                         Ok(job_id) => state
                             .jobs
                             .attach_process_subs(job_id, expansion.process_subs),
-                        // No job: nothing will open the FIFOs.
+                        // No job: nothing will use the substitutions.
                         Err(e) => {
                             eprintln!("{}: {}", expanded_program, e);
                             expansion.cleanup();
@@ -646,23 +671,27 @@ impl Command {
 
                     Ok(ExecutionResult::Success)
                 } else {
-                    // Foreground execution
-                    let exit_code = if redirects.is_empty() {
-                        // No redirections - use simple path
-                        external::execute_external(&expanded_program, expanded_args)
-                    } else {
-                        // Has redirections - use redirection-aware execution
-                        external::execute_external_with_redirects(
-                            &expanded_program,
-                            expanded_args,
-                            redirects,
-                            state,
-                        )
-                    }
-                    .unwrap_or_else(|e| {
-                        eprintln!("{}: {}", expanded_program, e);
-                        127
-                    });
+                    // Foreground execution. The program inherits the pipe
+                    // ends of its substitutions.
+                    let exit_code =
+                        crate::process_sub::while_inherited(&expansion.process_subs, || {
+                            if redirects.is_empty() {
+                                // No redirections - use simple path
+                                external::execute_external(&expanded_program, expanded_args)
+                            } else {
+                                // Has redirections - use redirection-aware execution
+                                external::execute_external_with_redirects(
+                                    &expanded_program,
+                                    expanded_args,
+                                    redirects,
+                                    state,
+                                )
+                            }
+                        })
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}: {}", expanded_program, e);
+                            127
+                        });
 
                     expansion.cleanup();
 
@@ -700,11 +729,14 @@ impl Command {
                     }
                 }
 
-                let exit_code = external::execute_pipeline(&expanded_stages, redirects, state)
-                    .unwrap_or_else(|e| {
-                        eprintln!("Pipeline error: {}", e);
-                        127
-                    });
+                // Every stage inherits the pipe ends of the substitutions.
+                let exit_code = crate::process_sub::while_inherited(&process_subs, || {
+                    external::execute_pipeline(&expanded_stages, redirects, state)
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("Pipeline error: {}", e);
+                    127
+                });
 
                 crate::word::Expansion {
                     fields: Vec::new(),

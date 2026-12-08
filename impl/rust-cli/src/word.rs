@@ -366,9 +366,12 @@ fn expand_segments(
                         && (text.contains('/') || word.segments.len() == 1)
                     {
                         let (prefix, rest) = text.split_at(text.find('/').unwrap_or(text.len()));
-                        let expanded = crate::parser::expand_tilde(prefix);
-                        if expanded != prefix {
-                            push(&mut out, &expanded, Role::Literal);
+                        // The prefix holds no `/`, so a tilde that expands
+                        // leaves nothing of it over. `~+` and `~-` are the
+                        // shell's own directories, as for any other word.
+                        let (directory, unexpanded) = crate::parser::expand_tilde(prefix, state);
+                        if unexpanded.is_empty() {
+                            push(&mut out, &directory, Role::Literal);
                             push(&mut out, rest, Role::Source);
                             continue;
                         }
@@ -406,11 +409,7 @@ fn expand_segments(
                 }
                 let mut proc_sub = ProcessSubstitution::create(*kind, cmd.clone(), state)?;
                 proc_sub.start(state)?;
-                push(
-                    &mut out,
-                    &proc_sub.fifo_path.to_string_lossy(),
-                    Role::Literal,
-                );
+                push(&mut out, &proc_sub.path.to_string_lossy(), Role::Literal);
                 started.push(proc_sub);
             }
         }

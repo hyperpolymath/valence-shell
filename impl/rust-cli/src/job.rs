@@ -53,6 +53,11 @@ pub struct Job {
     reaped: Vec<i32>,
     /// True once the reaper has returned this job as finished
     reported: bool,
+    /// The operations recorded for this job's redirections. While the job
+    /// runs it can write through the files they opened, so an undo of one
+    /// of them would not hold. They are held until the job leaves the
+    /// table, which it does once its processes have all been collected.
+    held: Vec<uuid::Uuid>,
 }
 
 /// A job that has ended, with the process substitutions it still held.
@@ -107,6 +112,7 @@ impl JobTable {
             pids,
             reaped: Vec::new(),
             reported: false,
+            held: Vec::new(),
         };
 
         self.jobs.push(job);
@@ -213,19 +219,42 @@ impl JobTable {
         lines
     }
 
-    /// Keep the process substitutions of a job until it ends: the job may open
-    /// a FIFO at any later time, so nothing is released while it runs.
+    /// Keep the process substitutions of a job until it ends, so their
+    /// children are reaped. The job was started holding its own copy of each
+    /// pipe end, so the shell closes its copy now: the pipe then ends with the
+    /// job, whether or not the shell is still there. A FIFO (where `/dev/fd`
+    /// is missing) may be opened by the job at any later time, so nothing is
+    /// released while the job runs.
     pub fn attach_process_subs(&mut self, id: usize, subs: Vec<ProcessSubstitution>) {
         if subs.is_empty() {
             return;
         }
-        self.process_subs.entry(id).or_default().extend(subs);
+        let kept = self.process_subs.entry(id).or_default();
+        for mut sub in subs {
+            sub.hand_over();
+            kept.push(sub);
+        }
     }
 
     /// Take the process substitutions of a job, for a caller that has seen the
     /// job end (`fg` waits for it itself).
     pub fn take_process_subs(&mut self, id: usize) -> Vec<ProcessSubstitution> {
         self.process_subs.remove(&id).unwrap_or_default()
+    }
+
+    /// Hold `operations`, the records of job `id`'s redirections, until the
+    /// job leaves the table. See [`JobTable::holder_of`].
+    pub fn hold_operations(&mut self, id: usize, operations: Vec<uuid::Uuid>) {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+            job.held.extend(operations);
+        }
+    }
+
+    /// The job that holds `operation`, if one does. A job holds the records
+    /// of its redirections for as long as it is in the table: a job that is
+    /// running, stopped, or killed but not yet collected can still write.
+    pub fn holder_of(&self, operation: uuid::Uuid) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.held.contains(&operation))
     }
 
     /// Release the substitutions of a job that has ended. Each one is checked
@@ -332,12 +361,13 @@ impl Default for JobTable {
 }
 
 /// When the shell exits, release the substitutions of the jobs that have
-/// ended. A job that is still running may open its FIFO later, so its
-/// substitutions are left alone: dropping one would end its child and remove
-/// the FIFO under the job.
-// snip: a substitution of a job that still runs at exit is never released.
-// Its FIFO stays in the temp directory, and its child stays blocked until the
-// job opens the FIFO. The exit does not wait for the job.
+/// ended. The substitutions of a job that is still running are left alone:
+/// dropping one would end its child under the job. The exit does not wait
+/// for the job. With a pipe this leaves nothing behind: the shell's copy of
+/// the end was closed when the job started, so the pipe ends with the job.
+// snip: with the FIFO fallback (no usable `/dev/fd`), a job that still runs
+// at exit and never opens its FIFO leaves the FIFO in the temp directory and
+// the child blocked. A FIFO the job does open is removed by the child.
 impl Drop for JobTable {
     fn drop(&mut self) {
         for finished in self.reap_finished() {
@@ -542,6 +572,25 @@ mod tests {
 
         table.remove_job(id);
         assert_eq!(table.jobs.len(), 0);
+    }
+
+    /// A job holds the records given to it, and only those, until it
+    /// leaves the table. A stopped job still holds them: it can resume.
+    #[test]
+    fn a_job_holds_its_operations_until_it_leaves_the_table() {
+        let mut table = JobTable::new();
+        let id = table.add_job(1234, "sleep 10".to_string(), vec![1234]);
+        let held = uuid::Uuid::from_u128(1);
+        let other = uuid::Uuid::from_u128(2);
+        table.hold_operations(id, vec![held]);
+
+        assert_eq!(table.holder_of(held).map(|job| job.id), Some(id));
+        assert!(table.holder_of(other).is_none());
+        table.update_job_state(1234, JobState::Stopped);
+        assert_eq!(table.holder_of(held).map(|job| job.id), Some(id));
+
+        table.remove_job(id);
+        assert!(table.holder_of(held).is_none());
     }
 
     #[test]

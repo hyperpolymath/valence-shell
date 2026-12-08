@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Changes that went around the handle on the session root, 2026-12-08
+:toc: preamble
+
+valence-shell#232 moved file changes in the session root onto a handle on
+the root (a `cap_std::fs::Dir`, see
+`docs/audits/2026-11-17-capstd-experiment.adoc`). The handle refuses a path
+that leads out of the root. Not every change was moved: some commands, and
+most of `undo`, `redo` and `rollback`, still changed a file by its absolute
+path, which the kernel resolves through every symbolic link in it. This note
+records those changes, the holes they left (r to x), and how they were
+closed.
+
+*Result.* Every change the shell makes to a file in the session root now
+goes through the handle, or through `impl/rust-cli/src/in_root.rs` where the
+handle does not offer the change in the form the shell needs. A clippy rule
+(`impl/rust-cli/clippy.toml`) fails the build when a change by path is added
+anywhere else. Holes b, o, p and q stay open; none of them is about the
+handle.
+
+== How they were found
+
+After #232, `impl/rust-cli/src` was searched for functions that create,
+change or remove a file by its path (`std::fs::remove_dir`, `std::fs::copy`,
+`std::os::unix::fs::symlink`, `std::fs::set_permissions`,
+`std::os::unix::fs::chown`, `std::fs::write`, `std::fs::rename` and the
+like). They remained in `rmdir`, `cp`, `ln -s`, `chmod` and `chown`, and in
+`undo`, `redo` and `rollback` for most kinds of record.
+
+Each was reproduced through the built shell, as a test in
+`impl/rust-cli/tests/regressions_parsed_path.rs`, which runs
+`vsh -r <root> -c '<commands>'`. In each test, `outside` is a directory next
+to the root, `lp` is a link in the root to `outside`, and `victim` is a file
+or directory in `outside`. The tests failed on 409d46c (the head of #232)
+with the symptoms below, before any fix was written (measured, Linux 6.18,
+glibc 2.39, run as root).
+
+== The holes
+
+[cols="1,2,4,4",options="header"]
+|===
+| Hole | Command | Reproduction | Seen on 409d46c
+
+| r | `rmdir`
+| `rmdir lp/victim`
+| The directory outside the root was removed.
+
+| s | `cp`
+| `cp f lp/copied`
+| `copied` was created outside the root.
+
+| t | `ln -s`
+| `ln -s anything lp/made`
+| `made` was created outside the root.
+
+| u | `chmod`
+| `vl` is a link to the outside file. `chmod 600 vl`; then
+`chmod 600 lp/victim`.
+| The outside file's mode became 600, both ways.
+
+| v | `chown`
+| As for u, with `chown`.
+| The outside file's owner changed, both ways.
+
+| w | `undo`, `redo`, `rollback`
+| A directory `d` in a recorded path is replaced by a link to `outside`
+after the record is made: `mkdir d; touch d/f`, then `undo`; the same
+with `echo A > d/f; echo B >> d/f`; `undo` then `redo` of `touch d/f`
+with the link made in between; `begin t; mkdir d; touch d/f`, then
+`rollback`.
+| Undo of `touch` removed the outside file. Undo of `>>` truncated it.
+Redo of `touch` created a file outside. Rollback of `touch` removed the
+outside file.
+
+| x | `chmod`, `chown`
+| `hl` is a hard link in the root to the outside file. `chmod 600 hl`;
+`chown <other> hl`.
+| `chmod` set the outside file's mode to 600; `chown` changed its owner.
+|===
+
+Hole x is hole n (`docs/audits/2026-11-17-capstd-experiment.adoc`) for the
+mode and the owner: a file's mode and owner belong to it under every name,
+and the handle cannot see a name outside the root.
+
+One more fault was found in `chmod` and `chown` on the way. They read the
+mode or the owner from the path without following its last link, and set the
+new one on the file the link names. Through a link inside the root, the mode
+read was the link's own (0777 on Linux): on 409d46c,
+`touch f; chmod 644 f; ln -s f l; chmod u+x l` left `f` with mode 777 instead
+of 744. The undo record saved the link's mode and owner, so undo did not give
+the file its own back. Both are plain regression tests in the same file.
+
+== The fix
+
+* `rmdir`, `cp`, `ln -s`, `chmod`, `chown`, and every arm of `undo`, `redo`
+  and `rollback` that changes a file, turn the path into a path beneath the
+  root (`ShellState::contained` or `contained_abs`) and act through the
+  handle (`ShellState::root_dir`).
+* `in_root::Resolved` serves `chmod` and `chown` and their undo and
+  rollback. It resolves the path beneath the root, following links inside
+  it, and refuses a link that leads out or holds an absolute path, as the
+  handle does everywhere else. It reads the mode and the owner from the file
+  it found, and sets them on that file by name in the directory that holds
+  it, without following the name (`fchmodat` and `fchownat` with
+  `AT_SYMLINK_NOFOLLOW`): if a link takes the name in between, the change
+  fails or reaches the link, never what the link names. It refuses a file
+  that is not a directory and has more than one name (hole x).
+* `in_root::copy_into` serves `cp` and the redo of `cp`. It reads the source
+  wherever it is, as any program the user runs can, and creates the copy
+  beneath the root only if nothing has the name, a link included.
+* Undo and rollback of `>>` open the file through
+  `redirection::open_checked_target`, which #232 already used for
+  redirections: a file with another name, or that is not a regular file, is
+  refused.
+* Error messages carry their cause. The shell prints only the outermost
+  message of an error, so `rmdir failed` alone would hide why.
+* `FileModification::reverse()` in `redirection.rs` is removed. Nothing
+  called it, and it truncated and appended by path.
+
+== Changes in behaviour
+
+* A path through a link that leads out of the session root, or that holds an
+  absolute path, is refused by `rmdir`, `cp` (destination), `ln -s` (the new
+  link), `chmod` and `chown`, as #232 already refused it for the other
+  commands. A link whose target stays inside the root is still followed.
+* `chmod` and `chown` refuse a file, other than a directory, that has more
+  than one name.
+* `chmod` and `chown` through a link inside the root read and set the mode
+  and the owner of the file the link names.
+* `redo` of `touch` and of `cp` refuses when something has taken the name
+  since the undo. Before, redo of `touch` emptied that file and redo of `cp`
+  replaced it.
+* `cp` no longer follows a dangling link at the destination. Before, the
+  check that the destination does not exist followed the link, found
+  nothing, and the copy was created wherever the link pointed.
+* `cp` refuses a source that is not a regular file, as before.
+
+== The rule that keeps it so
+
+`impl/rust-cli/clippy.toml` lists the functions that create, change or
+remove a file by its path, in `std`, `nix` and `libc`, under
+`disallowed-methods`. The lint is denied in the library (`src/lib.rs`) and
+the binary (`src/main.rs`), and allowed in tests and benchmarks
+(`[lints.clippy]` in `Cargo.toml`), whose fixtures are written by path. CI
+runs `cargo clippy --all-targets --all-features -- -D warnings`.
+
+The shell's own files are written by path, each in a function whose
+`#[allow]` gives the reason:
+
+* `state.rs`: the session root itself, when the shell creates it; the
+  history and its archive. The history is hole q, and moves out of the tree
+  with C3 (OD-57).
+* `audit_log.rs`: the audit log of `obliterate`, kept in the session root
+  for now; also hole q, closed by C3.
+* `process_sub.rs`: the FIFO of a process substitution where `/dev/fd` is
+  missing, under `/tmp` and named with a random UUID.
+* `in_root.rs`: `fchmodat` and `fchownat`, relative to a directory opened
+  through the handle.
+
+Checked both ways, with clippy 0.1.97: a call to `std::fs::write` planted in
+the library failed the run, as did a call to `std::os::unix::fs::symlink`
+planted in `main.rs`; with the plants removed, the run passed, test fixtures
+written by path included.
+
+The option the owner chose on 2026-12-08 put the writes outside the handle
+in one module. They sit in four, each in the functions named above. C3
+moves the history and the audit log out of the session root; it can then
+write them through a handle on the state directory and drop those allows.
+
+== Limits
+
+* The rule names functions. A function that is not on the list, from a
+  crate added later, is not caught until it is added. A call through a
+  function pointer or a trait object is not caught.
+* Programs the shell runs are not contained, by design: they run with the
+  user's authority. The capture experiment of the route plan is about them.
+* `chmod` relies on `fchmodat` honouring `AT_SYMLINK_NOFOLLOW` for a file
+  that is not a link. That works on Linux with glibc 2.39 and kernel 6.18,
+  where it was run; CI runs it on Linux and macOS. Older C libraries on
+  Linux refuse the flag; there `chmod` fails rather than follows a link.
+  That was not tested here.
+* The tests ran here as root. As another user, the `chown` checks change the
+  group, to a second group of the user; CI runs them that way on Linux and
+  macOS, and that is their first run as another user.
