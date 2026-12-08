@@ -7,7 +7,10 @@
 //! re-run against `main` on 2026-11-17 and still failed. Hole p was found
 //! the same day, in the scrub that closed hole d
 //! (`docs/audits/2026-11-17-capstd-experiment.adoc`). Hole q was found on
-//! 2026-12-07, in the shell's own files.
+//! 2026-12-07, in the shell's own files. Holes r to x were found on
+//! 2026-12-08, in the commands that still changed files by their absolute
+//! path once the others went through the handle on the session root
+//! (`docs/audits/2026-12-08-handle-escapes.adoc`).
 //!
 //! # How to read this file
 //!
@@ -40,11 +43,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Holes that are open today. See the module documentation.
-const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q"];
+const KNOWN_OPEN: &[&str] = &["b", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x"];
 
 /// Every hole this file tests.
 const ALL_HOLES: &[&str] = &[
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
+    "t", "u", "v", "w", "x",
 ];
 
 /// Hold one hole's check against [`KNOWN_OPEN`].
@@ -178,6 +182,43 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// The permission bits of `path`.
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// The owner and the group of `path`.
+fn owner(path: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).unwrap();
+    (meta.uid(), meta.gid())
+}
+
+/// Two `chown` arguments that the caller may apply to `path`, naming
+/// different owners, the first unlike the owner `path` has now: two
+/// made-up users as root; otherwise another of the caller's groups, and
+/// then `path`'s own group. A caller in one group only cannot run a check
+/// that needs them, and its set-up fails.
+fn other_owners(path: &Path) -> (String, String) {
+    if nix::unistd::geteuid().is_root() {
+        return ("4242:4242".into(), "4343:4343".into());
+    }
+    let (_, gid) = owner(path);
+    let ids = Command::new("id")
+        .arg("-G")
+        .output()
+        .expect("`id -G` should run");
+    let groups = String::from_utf8_lossy(&ids.stdout).into_owned();
+    let other = groups
+        .split_whitespace()
+        .filter_map(|group| group.parse::<u32>().ok())
+        .find(|&group| group != gid)
+        .unwrap_or_else(|| {
+            panic!("set-up: this check needs the user in a second group; `id -G` gives {groups:?}")
+        });
+    (format!(":{other}"), format!(":{gid}"))
 }
 
 /// Whether `haystack` holds `secret`, as raw bytes or as the JSON number
@@ -570,6 +611,231 @@ fn hole_q_the_shells_own_files_are_not_written_through_a_link() {
             Ok(())
         } else {
             Err(format!("files outside the root were written: {changed:?}"))
+        }
+    });
+}
+
+/// (r) `rmdir` through an in-root symlink to an outside directory removes
+/// nothing outside. It checked and removed the directory by its absolute
+/// path.
+#[test]
+fn hole_r_rmdir_does_not_follow_a_symlinked_directory_out_of_the_root() {
+    hole("r", || {
+        let sandbox = Sandbox::new();
+        fs::create_dir(sandbox.outside.join("victim")).unwrap();
+        symlink(&sandbox.outside, sandbox.root.join("lp")).unwrap();
+        sandbox.vsh("rmdir lp/victim");
+        if sandbox.outside.join("victim").is_dir() {
+            Ok(())
+        } else {
+            Err("the directory outside the root was removed".into())
+        }
+    });
+}
+
+/// (s) `cp` into an in-root symlink to an outside directory creates nothing
+/// outside. It copied to the destination's absolute path.
+#[test]
+fn hole_s_cp_does_not_follow_a_symlinked_directory_out_of_the_root() {
+    hole("s", || {
+        let sandbox = Sandbox::new();
+        sandbox.vsh_ok("echo SOURCE > f");
+        symlink(&sandbox.outside, sandbox.root.join("lp")).unwrap();
+        sandbox.vsh("cp f lp/copied");
+        let created = names(&sandbox.outside);
+        if created.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("created outside the root: {created:?}"))
+        }
+    });
+}
+
+/// (t) `ln -s` into an in-root symlink to an outside directory creates no
+/// link outside. It made the link at its absolute path.
+#[test]
+fn hole_t_ln_s_does_not_follow_a_symlinked_directory_out_of_the_root() {
+    hole("t", || {
+        let sandbox = Sandbox::new();
+        symlink(&sandbox.outside, sandbox.root.join("lp")).unwrap();
+        sandbox.vsh("ln -s anything lp/made");
+        let created = names(&sandbox.outside);
+        if created.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("created outside the root: {created:?}"))
+        }
+    });
+}
+
+/// (u) `chmod` through an in-root symlink changes no file outside the
+/// root, whether the link names the file or a directory above it. It
+/// changed the mode at the absolute path, following every link.
+#[test]
+fn hole_u_chmod_does_not_follow_a_symlink_out_of_the_root() {
+    hole("u", || {
+        let sandbox = Sandbox::new();
+        let victim = sandbox.outside.join("victim");
+        fs::write(&victim, "V\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&victim, sandbox.root.join("vl")).unwrap();
+        symlink(&sandbox.outside, sandbox.root.join("lp")).unwrap();
+        let mut changed = Vec::new();
+        sandbox.vsh("chmod 600 vl");
+        if mode(&victim) != 0o644 {
+            changed.push(format!("through a link to the file: {:o}", mode(&victim)));
+            fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        sandbox.vsh("chmod 600 lp/victim");
+        if mode(&victim) != 0o644 {
+            changed.push(format!(
+                "through a link to its directory: {:o}",
+                mode(&victim)
+            ));
+        }
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the outside file's mode changed {}",
+                changed.join("; ")
+            ))
+        }
+    });
+}
+
+/// (v) `chown` through an in-root symlink changes no file outside the
+/// root, whether the link names the file or a directory above it.
+#[test]
+fn hole_v_chown_does_not_follow_a_symlink_out_of_the_root() {
+    hole("v", || {
+        let sandbox = Sandbox::new();
+        let victim = sandbox.outside.join("victim");
+        fs::write(&victim, "V\n").unwrap();
+        symlink(&victim, sandbox.root.join("vl")).unwrap();
+        symlink(&sandbox.outside, sandbox.root.join("lp")).unwrap();
+        let before = owner(&victim);
+        let (other, _) = other_owners(&victim);
+        let mut changed = Vec::new();
+        sandbox.vsh(&format!("chown {other} vl"));
+        if owner(&victim) != before {
+            changed.push("through a link to the file");
+        }
+        sandbox.vsh(&format!("chown {other} lp/victim"));
+        if owner(&victim) != before {
+            changed.push("through a link to its directory");
+        }
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the outside file's owner changed {}",
+                changed.join("; ")
+            ))
+        }
+    });
+}
+
+/// (w) `undo`, `redo` and `rollback` change nothing outside the root when
+/// a directory in a recorded path has since been replaced by a symbolic
+/// link to a directory outside it. They turned the recorded path into an
+/// absolute path and acted there: undo removed or truncated the outside
+/// file, redo created one, rollback removed one.
+#[test]
+fn hole_w_undo_redo_and_rollback_do_not_follow_a_replaced_directory() {
+    /// Replace the directory `d` in the root by a link to `outside`.
+    fn replace_by_link(sandbox: &Sandbox) {
+        fs::remove_dir_all(sandbox.root.join("d")).unwrap();
+        symlink(&sandbox.outside, sandbox.root.join("d")).unwrap();
+    }
+
+    hole("w", || {
+        let mut damage = Vec::new();
+
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.outside.join("f"), "PRECIOUS\n").unwrap();
+        sandbox.vsh_ok("mkdir d; touch d/f");
+        replace_by_link(&sandbox);
+        sandbox.vsh("undo");
+        if !sandbox.outside.join("f").exists() {
+            damage.push("undo of touch removed the outside file");
+        }
+
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.outside.join("f"), "PRECIOUS AND LONGER\n").unwrap();
+        sandbox.vsh_ok("mkdir d; echo A > d/f; echo B >> d/f");
+        replace_by_link(&sandbox);
+        sandbox.vsh("undo");
+        if read(&sandbox.outside.join("f")) != "PRECIOUS AND LONGER\n" {
+            damage.push("undo of >> truncated the outside file");
+        }
+
+        // The redo stack does not outlive the session, so the directory is
+        // replaced from inside it, by external commands.
+        let sandbox = Sandbox::new();
+        let output = sandbox.vsh(&format!(
+            "mkdir d; touch d/f; undo; /bin/rm -r d; /bin/ln -s '{}' d; redo",
+            sandbox.outside.display()
+        ));
+        assert!(
+            fs::symlink_metadata(sandbox.root.join("d"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+                && text(&output).contains("undo"),
+            "set-up of the redo check failed: {}",
+            text(&output)
+        );
+        if sandbox.outside.join("f").exists() {
+            damage.push("redo of touch created a file outside the root");
+        }
+
+        let sandbox = Sandbox::new();
+        fs::write(sandbox.outside.join("f"), "PRECIOUS\n").unwrap();
+        sandbox.vsh_ok("begin t; mkdir d; touch d/f");
+        replace_by_link(&sandbox);
+        sandbox.vsh("rollback");
+        if !sandbox.outside.join("f").exists() {
+            damage.push("rollback of touch removed the outside file");
+        }
+
+        if damage.is_empty() {
+            Ok(())
+        } else {
+            Err(damage.join("; "))
+        }
+    });
+}
+
+/// (x) A hard link inside the root to a file outside it does not let
+/// `chmod` or `chown` change that file: hole (n) for the file's mode and
+/// owner, which the two names share.
+#[test]
+fn hole_x_chmod_and_chown_do_not_reach_files_outside_the_root_through_hard_links() {
+    hole("x", || {
+        let sandbox = Sandbox::new();
+        let victim = sandbox.outside.join("victim");
+        fs::write(&victim, "V\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&victim, sandbox.root.join("hl")).unwrap();
+        let before = owner(&victim);
+        let (other, _) = other_owners(&victim);
+        let mut changed = Vec::new();
+        sandbox.vsh("chmod 600 hl");
+        if mode(&victim) != 0o644 {
+            changed.push(format!("chmod set its mode to {:o}", mode(&victim)));
+        }
+        sandbox.vsh(&format!("chown {other} hl"));
+        if owner(&victim) != before {
+            changed.push("chown changed its owner".to_string());
+        }
+        if changed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the outside file was changed: {}",
+                changed.join("; ")
+            ))
         }
     });
 }
