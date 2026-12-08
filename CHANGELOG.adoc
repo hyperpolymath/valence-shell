@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Fixed — 2026-12-08 (changes that went around the handle on the session root)
+
+- `rmdir`, `cp`, `ln -s`, `chmod` and `chown`, and `undo`, `redo` and
+  `rollback`, change files through the handle on the session root, as the
+  other commands do since #232. Each of them followed a link out of the
+  root and changed what was there (holes r to w in
+  `impl/rust-cli/tests/regressions_parsed_path.rs`). See
+  `docs/audits/2026-12-08-handle-escapes.adoc`.
+- `chmod` and `chown` refuse a file, other than a directory, that has
+  another name. Through a hard link they changed a file outside the root
+  (hole x).
+- `chmod` and `chown` through a link inside the root read the mode and the
+  owner of the file the link names. They read the link's own, so
+  `chmod u+x l` made the file world-writable, and undo did not give the
+  file its own mode or owner back.
+- `redo` of `touch` and of `cp` refuses when something has taken the name
+  since the undo. It emptied or replaced that file.
+- A clippy rule (`impl/rust-cli/clippy.toml`) fails the build when the shell
+  changes a file by its path outside the functions that say why.
+
 === Fixed — 2026-12-07 (process substitution leaves nothing behind, #245)
 
 - `<(cmd)` and `>(cmd)` are anonymous pipes named `/dev/fd/N`, as in bash,
