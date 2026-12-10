@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Rust / Creusot / Pearlite bootstrap: scope and proof design
+:toc:
+
+== Status
+
+This is a design note, not an implementation or proof result. No Creusot or
+Pearlite contracts have been added by this note, and nothing here is verified.
+The repository's current ground-truth record says the Rust leg is `TESTED` and
+Creusot/Pearlite and Verus are `OPEN`:
+`docs/audits/2026-11-09-proof-ground-truth.adoc`.
+
+The normative direction is already OD-31 in
+`docs/plans/VSH-ROUTE-PLAN-2026-11-04.adoc`: extract `vsh-core`, then verify its
+`step` and `inverse` with Creusot/Pearlite and Verus. This note makes that first
+slice concrete; it does not replace or amend the route plan or proof policy.
+
+== Repository shape and boundary
+
+There are 99 Rust source files in the checkout, spanning production code,
+tests, benchmarks and fuzzing. They are not one uniform proof target:
+
+* `impl/rust-cli/` is the shell executable and its large OS-facing CLI crate.
+* `ffi/rust/` is a separate library with POSIX, filesystem, time, randomness,
+  and secure-memory interfaces.
+* `impl/rust-cli/tests/`, `benches/`, and `fuzz/` are validation/support code,
+  not part of the shipped core proof target.
+
+Do not try to contract the whole CLI or FFI crate first. The first verified
+surface should be a new, small `vsh-core` crate with deterministic, owned data
+and no filesystem, process, terminal, clock, randomness, or raw-pointer access.
+Keep path resolution, actual filesystem effects, journaling, process control,
+and all `unsafe`/FFI calls outside that surface. The CLI should translate
+between OS values and core values at an explicit boundary.
+
+== First proof slice
+
+Extract only the reversible operation algebra and its state transition from the
+shell's current operation/history representation. Start with the operation
+subset that can be represented without filesystem effects:
+
+* a core operation value containing the complete data needed to apply and
+  invert it (not just the existing `OperationType` tag);
+* a finite abstract filesystem/state value and an explicit operation
+  precondition;
+* `apply`/`step` returning a typed result rather than performing I/O;
+* `inverse` derived from the recorded before-state data, with irreversible
+  operations represented explicitly as having no inverse.
+
+The existing `OperationType::inverse()` is useful inventory, but its tag-only
+result is not sufficient to establish undo correctness: operations such as
+`WriteFile`, `Move`, `Chmod`, and variable restoration need their saved data.
+Do not copy the current runtime checks or filesystem mutations into the core.
+
+=== Contract obligations to write first
+
+For the core API, specify and then prove these properties in small increments:
+
+. *Failure is non-mutating*: an operation rejected by its precondition returns
+  an error and leaves the input state unchanged.
+. *Successful-step shape*: a successful step returns a state satisfying the
+  operation's abstract postcondition and a record containing the data required
+  for its inverse.
+. *Undo round trip*: for each supported operation and its exact precondition,
+  applying the recorded inverse after the operation restores the original
+  abstract state (under the model's declared observational equality).
+. *Irreversibility is explicit*: `Obliterate` and `HardwareErase` cannot be
+  passed off as reversible operations; no inverse theorem is stated for them.
+. *Composition*: only after single-step obligations hold, prove the sequence
+  law for a list of successful reversible steps.
+
+Each Pearlite contract must state its preconditions, postconditions, and
+variants where termination is not structurally obvious. Use named predicates
+for filesystem/state invariants rather than duplicating long expressions.
+Contracts must match the Agda-canonical specification after its relevant
+obligations are resolved; until that comparison is done, mark correspondence
+as open rather than claiming refinement.
+
+== Staged implementation and evidence
+
+. *Toolchain gate*: pin and record Rust, Creusot, Why3, and every selected
+  prover version and source/hash. Establish a minimal CI job that verifies an
+  intentionally tiny contract before beginning extraction. Respect the repo's
+  proof-policy toolchain/deviation and evidence requirements.
+. *Model alignment*: choose the exact Agda definitions and operation subset;
+  record any mismatch before porting. Tests and differential checks are useful
+  correspondence evidence, not a proof of Rust refinement.
+. *Core extraction*: add `vsh-core` as a workspace member; move only pure
+  types and transitions. Keep behavior-preserving tests around the CLI adapter.
+. *Creusot contracts*: add contracts incrementally, one operation at a time;
+  require the verifier to discharge them in CI. Record unsupported constructs
+  and isolate them behind a small reviewed interface instead of silently
+  weakening specifications.
+. *Second verifier*: add the required Verus contracts/checks for the same core
+  obligations; report each verifier's result separately.
+. *Boundary evidence*: use Kani for eligible unsafe/FFI seams, and retain
+  explicit assumptions for OS behavior. Neither tool proves the kernel,
+  storage hardware, or the CLI-to-core refinement automatically.
+
+A green test suite, a compiling contract annotation, or an unchecked proof
+script is not a proof result. Update `PROOF-NEEDS.adoc` and the ground-truth
+audit only from reproducible CI receipts; keep the status `OPEN` until those
+receipts exist.
+
+== Not in this bootstrap
+
+* blanket annotations over all 99 Rust files;
+* claims that the existing shell is formally verified;
+* treating runtime `verify_*` checks, property tests, or correspondence tests
+  as source-level Creusot proofs;
+* proving actual POSIX/filesystem behavior from the abstract model alone;
+* changing the normative OD-31 scope or the estate proof policy.

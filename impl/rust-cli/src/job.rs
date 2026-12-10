@@ -81,6 +81,9 @@ pub struct JobTable {
     /// Process substitutions that a job may still open, by job id. They live
     /// here, not in [`Job`], because a substitution cannot be cloned.
     process_subs: std::collections::HashMap<usize, Vec<ProcessSubstitution>>,
+    /// Substitutions shared by background jobs started within one function
+    /// call. Keep them until every inheriting job has ended.
+    shared_process_subs: Vec<(Vec<usize>, Vec<ProcessSubstitution>)>,
     /// Substitutions of jobs that have ended, whose children have not exited
     /// yet. A connected `>(cmd)` can work on after its writer has ended.
     finishing: Vec<ProcessSubstitution>,
@@ -95,6 +98,7 @@ impl JobTable {
             current_job_id: None,
             previous_job_id: None,
             process_subs: std::collections::HashMap::new(),
+            shared_process_subs: Vec::new(),
             finishing: Vec::new(),
         }
     }
@@ -173,6 +177,8 @@ impl JobTable {
         // A substitution that is still here belongs to a job that is gone:
         // dropping it ends its child and removes its FIFO.
         self.process_subs.remove(&id);
+        let released = self.detach_shared_process_subs(id);
+        self.finish_process_subs(released);
 
         // Update markers if removed job was current/previous
         if self.current_job_id == Some(id) {
@@ -239,7 +245,49 @@ impl JobTable {
     /// Take the process substitutions of a job, for a caller that has seen the
     /// job end (`fg` waits for it itself).
     pub fn take_process_subs(&mut self, id: usize) -> Vec<ProcessSubstitution> {
-        self.process_subs.remove(&id).unwrap_or_default()
+        let mut subs = self.process_subs.remove(&id).unwrap_or_default();
+        subs.extend(self.detach_shared_process_subs(id));
+        subs
+    }
+
+    /// Transfer substitutions used by multiple function-launched jobs as one
+    /// ownership group. Each job inherits its own descriptors, but a FIFO (or
+    /// the helper child) must remain alive until the last such job ends.
+    pub fn attach_process_subs_to_jobs(
+        &mut self,
+        ids: Vec<usize>,
+        mut subs: Vec<ProcessSubstitution>,
+    ) {
+        let ids: Vec<usize> = ids
+            .into_iter()
+            .filter(|id| self.jobs.iter().any(|job| job.id == *id))
+            .collect();
+        if ids.is_empty() || subs.is_empty() {
+            self.finish_process_subs(subs);
+            return;
+        }
+        for sub in &mut subs {
+            sub.hand_over();
+        }
+        self.shared_process_subs.push((ids, subs));
+    }
+
+    /// Remove one completed job from shared ownership groups. Return groups
+    /// whose final inheriting job has now ended.
+    fn detach_shared_process_subs(&mut self, id: usize) -> Vec<ProcessSubstitution> {
+        let mut released = Vec::new();
+        let mut index = 0;
+        while index < self.shared_process_subs.len() {
+            let (jobs, _) = &mut self.shared_process_subs[index];
+            jobs.retain(|job_id| *job_id != id);
+            if jobs.is_empty() {
+                let (_, subs) = self.shared_process_subs.swap_remove(index);
+                released.extend(subs);
+            } else {
+                index += 1;
+            }
+        }
+        released
     }
 
     /// Hold `operations`, the records of job `id`'s redirections, until the
@@ -334,10 +382,14 @@ impl JobTable {
         }
         finished
             .into_iter()
-            .map(|(id, command)| FinishedJob {
-                id,
-                command,
-                process_subs: self.process_subs.remove(&id).unwrap_or_default(),
+            .map(|(id, command)| {
+                let mut process_subs = self.process_subs.remove(&id).unwrap_or_default();
+                process_subs.extend(self.detach_shared_process_subs(id));
+                FinishedJob {
+                    id,
+                    command,
+                    process_subs,
+                }
             })
             .collect()
     }
@@ -380,6 +432,11 @@ impl Drop for JobTable {
             sub.leave_running();
         }
         for (_, subs) in self.process_subs.drain() {
+            for sub in subs {
+                sub.leave_running();
+            }
+        }
+        for (_, subs) in self.shared_process_subs.drain(..) {
             for sub in subs {
                 sub.leave_running();
             }
