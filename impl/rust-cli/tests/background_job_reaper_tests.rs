@@ -341,6 +341,24 @@ fn an_output_substitution_still_working_at_exit_leaves_no_fifo() {
 }
 
 #[test]
+fn a_background_job_in_a_function_keeps_its_substitution() {
+    let dir = TempDir::new().unwrap();
+    let run = vsh(
+        dir.path(),
+        "f() { sh -c 'sleep 0.2; cat \"$1\" > \"$2\" && : > \"$2.ok\"' sh \"$1\" out & }; f <(printf x); /bin/sleep 0.1; echo tick",
+        10,
+    );
+    assert!(run.success);
+    assert!(run.stdout.contains("tick"), "stdout: {}", run.stdout);
+    let success_marker = dir.path().join("out.ok");
+    assert!(
+        eventually(5, || success_marker.exists()),
+        "background function job did not read the substitution"
+    );
+    assert_eq!(fifos_of(run.pid), Vec::<String>::new());
+}
+
+#[test]
 fn a_command_does_not_wait_for_a_substitution_it_never_reads() {
     // `echo <(sleep 5)` prints the path and is done. The shell must go on
     // at once, as bash does, and settle the substitution later.

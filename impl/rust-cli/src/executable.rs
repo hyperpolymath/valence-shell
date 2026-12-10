@@ -631,12 +631,30 @@ impl Command {
                 // double-lookup plus expect shape could panic and duplicated
                 // the lookup.
                 if let Some(func_def) = state.functions.get(&expanded_program).cloned() {
-                    // The commands of the body may open `/dev/fd/N`.
+                    // The commands of the body may open `/dev/fd/N`. A
+                    // background job started by the function inherits those
+                    // descriptors too, and may not open a FIFO-backed
+                    // substitution until after the function returns.
+                    let jobs_before: Vec<usize> =
+                        state.jobs.jobs().iter().map(|job| job.id).collect();
                     let result =
                         crate::process_sub::while_inherited(&expansion.process_subs, || {
                             execute_function_call(&func_def, &expansion.lossy_fields(), state)
                         });
-                    expansion.finish(&mut state.jobs);
+                    let new_job_ids: Vec<usize> = state
+                        .jobs
+                        .jobs()
+                        .iter()
+                        .filter(|job| !jobs_before.contains(&job.id))
+                        .map(|job| job.id)
+                        .collect();
+                    if new_job_ids.is_empty() {
+                        expansion.finish(&mut state.jobs);
+                    } else {
+                        state
+                            .jobs
+                            .attach_process_subs_to_jobs(new_job_ids, expansion.process_subs);
+                    }
                     return result;
                 }
 
