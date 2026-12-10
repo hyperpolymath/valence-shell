@@ -904,6 +904,35 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+/// Read the inside of a `${...}` reference, the opening `${` already read,
+/// and consume its closing `}`. Returns the text and whether a closing `}`
+/// was found.
+///
+/// A `${` inside (`${O:-${I}}`) opens a level that its own `}` closes, so the
+/// reference ends at the `}` that matches its own `${`. As in bash, only `${`
+/// nests: a bare `{` is ordinary text, so `${O:-a{b}c}` is the default `a{b`
+/// followed by `c}`. Every expander reads a reference through this one
+/// function, so they agree on where it ends.
+fn read_braced_parameter(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, bool) {
+    let mut text = String::new();
+    let mut depth = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '}' if depth == 0 => return (text, true),
+            '}' => depth -= 1,
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next(); // the '{'
+                depth += 1;
+                text.push_str("${");
+                continue;
+            }
+            _ => {}
+        }
+        text.push(ch);
+    }
+    (text, false)
+}
+
 /// Parse a variable reference ($VAR or ${VAR}) from the character stream
 fn parse_variable(
     chars: &mut std::iter::Peekable<std::str::Chars>,
@@ -918,22 +947,9 @@ fn parse_variable(
     } else if chars.peek() == Some(&'{') {
         // Braced form: ${VAR}
         chars.next(); // consume '{'
-        let mut var_name = String::new();
-
-        loop {
-            match chars.peek() {
-                Some(&'}') => {
-                    chars.next(); // consume '}'
-                    break;
-                }
-                Some(&ch) => {
-                    var_name.push(ch);
-                    chars.next();
-                }
-                None => {
-                    return Err(anyhow!("Unclosed braced variable reference"));
-                }
-            }
+        let (var_name, closed) = read_braced_parameter(chars);
+        if !closed {
+            return Err(anyhow!("Unclosed braced variable reference"));
         }
 
         word.push_braced_variable(var_name, quote);
@@ -2097,17 +2113,7 @@ pub fn expand_with_command_sub(
             } else if chars.peek() == Some(&'{') {
                 // Braced form: ${VAR}
                 chars.next(); // consume '{'
-                let mut var_name = String::new();
-
-                // Read until '}'
-                while let Some(&c) = chars.peek() {
-                    if c == '}' {
-                        chars.next(); // consume '}'
-                        break;
-                    }
-                    chars.next();
-                    var_name.push(c);
-                }
+                let (var_name, _closed) = read_braced_parameter(&mut chars);
 
                 // Expand the variable
                 result.push_str(&state.expand_variable(&var_name));
@@ -2549,23 +2555,7 @@ pub fn expand_variables(input: &str, state: &crate::state::ShellState) -> String
             if chars.peek() == Some(&'{') {
                 // Braced form: ${VAR} or ${VAR:-default}, etc.
                 chars.next(); // consume '{'
-                let mut var_expr = String::new();
-
-                // Read until '}', handling nested braces
-                let mut brace_depth = 1;
-                while let Some(&c) = chars.peek() {
-                    if c == '}' {
-                        brace_depth -= 1;
-                        if brace_depth == 0 {
-                            chars.next(); // consume '}'
-                            break;
-                        }
-                    } else if c == '{' {
-                        brace_depth += 1;
-                    }
-                    chars.next();
-                    var_expr.push(c);
-                }
+                let (var_expr, _closed) = read_braced_parameter(&mut chars);
 
                 // Parse the parameter expansion
                 match parse_parameter_expansion(&var_expr) {

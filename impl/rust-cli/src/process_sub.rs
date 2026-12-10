@@ -658,6 +658,7 @@ mod tests {
             "printf '%s' \"$1\" > \"$2\"",
             &[arg, out.clone().into_os_string()],
         )
+        .stdin(std::process::Stdio::null())
         .spawn()
         .unwrap();
         assert!(child.wait().unwrap().success());
