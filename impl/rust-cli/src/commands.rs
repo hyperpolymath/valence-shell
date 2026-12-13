@@ -15,6 +15,48 @@ use crate::proof_refs;
 use crate::state::{Operation, OperationType, RedoData, ShellState};
 use crate::verification;
 
+/// Like [`Context::context`], but the message keeps its cause. The shell
+/// prints only the outermost message of an error, and a change refused
+/// beneath the session root has to say why ("a path led outside of the
+/// filesystem").
+trait ContextWithCause<T> {
+    fn context_with_cause(self, context: &str) -> Result<T>;
+}
+
+impl<T, E: Into<anyhow::Error>> ContextWithCause<T> for std::result::Result<T, E> {
+    fn context_with_cause(self, context: &str) -> Result<T> {
+        self.map_err(|e| anyhow::anyhow!("{context}: {:#}", e.into()))
+    }
+}
+
+/// The target of a symbolic link as the bytes an operation record stores.
+///
+/// On Unix a link target is a string of bytes and need not be text, so the
+/// bytes are kept as they are. Turning them into text first replaced what
+/// was not text, and undo then made a link to a different path.
+#[cfg(unix)]
+fn link_target_bytes(target: &std::path::Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn link_target_bytes(target: &std::path::Path) -> Vec<u8> {
+    target.to_string_lossy().into_owned().into_bytes()
+}
+
+/// The link target an operation record stores, as a path.
+#[cfg(unix)]
+fn link_target_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn link_target_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
 // Secure deletion (RMO - Remove-Match-Obliterate)
 pub mod secure_deletion;
 
@@ -79,7 +121,7 @@ pub enum CommandError {
 pub fn mkdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     let op = apply_mkdir(state, path)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     // Output
     println!(
@@ -108,7 +150,7 @@ fn apply_mkdir(state: &ShellState, path: &str) -> Result<Operation> {
     let full_path = state.resolve_path(path);
 
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_mkdir(state.root(), path)?;
+    verification::verify_mkdir(state.root(), &state.rooted(path))?;
 
     // Check preconditions (matching Coq)
     if full_path.exists() {
@@ -120,8 +162,12 @@ fn apply_mkdir(state: &ShellState, path: &str) -> Result<Operation> {
         anyhow::bail!("Parent directory does not exist (ENOENT)");
     }
 
-    // Execute operation
-    fs::create_dir(&full_path).context("mkdir failed")?;
+    // Execute operation, beneath the session root.
+    let contained = state.contained(path)?;
+    state
+        .root_dir()
+        .create_dir(&contained)
+        .context("mkdir failed")?;
 
     Ok(Operation::new(OperationType::Mkdir, path.to_string(), None))
 }
@@ -155,7 +201,7 @@ fn apply_mkdir(state: &ShellState, path: &str) -> Result<Operation> {
 pub fn rmdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     let op = apply_rmdir(state, path)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -174,24 +220,36 @@ pub fn rmdir(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
 
 /// Check, execute and describe an `rmdir`, without recording it.
 fn apply_rmdir(state: &ShellState, path: &str) -> Result<Operation> {
-    let full_path = state.resolve_path(path);
-
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_rmdir(state.root(), path)?;
+    verification::verify_rmdir(state.root(), &state.rooted(path))?;
 
-    // Check preconditions
-    if !full_path.exists() {
-        anyhow::bail!("Path does not exist (ENOENT)");
-    }
-    if !full_path.is_dir() {
+    // Check preconditions, and remove, beneath the session root. The
+    // directory itself is not followed if it is a link: `rmdir` of a link
+    // removes nothing, as rmdir(2) does.
+    let contained = state.contained(path)?;
+    let root = state.root_dir();
+    let named = match root.symlink_metadata(&contained) {
+        Ok(named) => named,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Path does not exist (ENOENT)")
+        }
+        Err(e) => return Err(e).context_with_cause("rmdir failed"),
+    };
+    if !named.is_dir() {
         anyhow::bail!("Path is not a directory (ENOTDIR)");
     }
-    if fs::read_dir(&full_path)?.next().is_some() {
+    if root
+        .read_dir(&contained)
+        .context_with_cause("rmdir failed")?
+        .next()
+        .is_some()
+    {
         anyhow::bail!("Directory is not empty (ENOTEMPTY)");
     }
 
     // Execute
-    fs::remove_dir(&full_path).context("rmdir failed")?;
+    root.remove_dir(&contained)
+        .context_with_cause("rmdir failed")?;
 
     Ok(Operation::new(OperationType::Rmdir, path.to_string(), None))
 }
@@ -223,7 +281,7 @@ fn apply_rmdir(state: &ShellState, path: &str) -> Result<Operation> {
 pub fn touch(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     let op = apply_create_file(state, path, &[], None)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -253,7 +311,7 @@ fn apply_create_file(
     let full_path = state.resolve_path(path);
 
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_create_file(state.root(), path)?;
+    verification::verify_create_file(state.root(), &state.rooted(path))?;
 
     if full_path.exists() {
         anyhow::bail!("Path already exists (EEXIST)");
@@ -264,17 +322,23 @@ fn apply_create_file(
         anyhow::bail!("Parent directory does not exist (ENOENT)");
     }
 
-    // `create_new` so a file that appeared since the check is never truncated.
-    let mut options = fs::OpenOptions::new();
+    // Create beneath the session root. `create_new` so a file that appeared
+    // since the check is never truncated.
+    let contained = state.contained(path)?;
+    let mut options = cap_std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     // A mode to restore is also the creation mode, so the file is never
     // wider than it, even before the exact mode is set below.
     #[cfg(unix)]
     if let Some(mode) = mode {
-        use std::os::unix::fs::OpenOptionsExt;
+        use cap_std::fs::OpenOptionsExt;
         options.mode(mode & 0o777);
     }
-    let mut file = options.open(&full_path).context("touch failed")?;
+    let mut file = state
+        .root_dir()
+        .open_with(&contained, &options)
+        .context("touch failed")?
+        .into_std();
     let written = file.write_all(content).and_then(|()| {
         // After the write: the creation mode is cut down by the umask, and
         // writing can clear the set-user-ID and set-group-ID bits.
@@ -290,7 +354,7 @@ fn apply_create_file(
         // before, and it would block a retry.
         drop(file);
         let error = anyhow::Error::new(e).context("touch failed");
-        return Err(match fs::remove_file(&full_path) {
+        return Err(match state.root_dir().remove_file(&contained) {
             Ok(()) => error,
             Err(cleanup_error) => error.context(format!(
                 "the partial file {} could not be removed: {}",
@@ -304,6 +368,138 @@ fn apply_create_file(
         path.to_string(),
         None,
     ))
+}
+
+/// The permissions, owner and modification time in `meta`.
+#[cfg(unix)]
+fn file_meta(meta: &cap_std::fs::Metadata) -> Option<crate::state::FileMeta> {
+    use cap_std::fs::MetadataExt;
+    Some(crate::state::FileMeta {
+        mode: meta.mode() & 0o7777,
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+    })
+}
+
+#[cfg(not(unix))]
+fn file_meta(_meta: &cap_std::fs::Metadata) -> Option<crate::state::FileMeta> {
+    None
+}
+
+/// Put back a file that was removed: its content, and what it was if
+/// `meta` is known.
+///
+/// `recorded` is a path from the history, relative to the session root. The
+/// file is created beneath the session root, and only if nothing has the
+/// name. Whatever has taken the name since the removal is left as it is:
+/// writing over it replaced a file that another program had made. The file
+/// is created readable by its owner only, and gets its recorded
+/// permissions once the content is in place, so its content is never
+/// exposed under looser permissions than it had.
+fn restore_removed_file(
+    state: &ShellState,
+    recorded: &str,
+    content: &[u8],
+    meta: Option<&crate::state::FileMeta>,
+) -> Result<()> {
+    use std::io::Write;
+
+    let contained = state.contained_abs(&state.resolve_op_path(recorded))?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match state.root_dir().open_with(&contained, &options) {
+        Ok(file) => file.into_std(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+            "something else has the name {recorded} now, and it was left as it is; \
+             move it away to restore the removed file"
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    file.write_all(content)?;
+
+    #[cfg(unix)]
+    if let Some(meta) = meta {
+        use std::os::unix::fs::PermissionsExt;
+        // The owner first: changing it clears set-ID bits. It needs
+        // privilege when the owner differs, so a failure is not an error.
+        let _ = std::os::unix::fs::fchown(&file, Some(meta.uid), Some(meta.gid));
+        file.set_permissions(fs::Permissions::from_mode(meta.mode & 0o7777))?;
+        if let Some(modified) = modification_time(meta) {
+            file.set_modified(modified)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+
+    Ok(())
+}
+
+/// Put back the content of a file that a redirection emptied.
+///
+/// `recorded` is a path from the history, relative to the session root. The
+/// file must still be there. It is opened beneath the session root without
+/// truncating it and checked while open, as a redirection's target is: a
+/// regular file with no other name. Only then is it emptied and written.
+/// Opening it with truncation emptied whatever had the name by then, a
+/// hard link to a file outside the session root included.
+fn restore_content(state: &ShellState, recorded: &str, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let path = state.resolve_op_path(recorded);
+    let contained = state.contained_abs(&path)?;
+    let mut file =
+        crate::redirection::open_checked_target(state.root_dir(), &contained, &path)?.into_std();
+    file.set_len(0)?;
+    file.write_all(content)?;
+    Ok(())
+}
+
+/// The recorded modification time as a `SystemTime`, if it is representable.
+#[cfg(unix)]
+fn modification_time(meta: &crate::state::FileMeta) -> Option<std::time::SystemTime> {
+    let nanos = u32::try_from(meta.mtime_nsec).ok()?;
+    if meta.mtime >= 0 {
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(meta.mtime as u64, nanos))
+    } else {
+        std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(meta.mtime.unsigned_abs()))?
+            .checked_add(std::time::Duration::from_nanos(u64::from(nanos)))
+    }
+}
+
+/// Remove the regular file at `contained` (beneath the session root), which
+/// `named` describes, and return what undo needs to put it back: its content
+/// and what the file was. `command` names the caller in the error.
+///
+/// A file that cannot be read cannot be restored, so it is not removed:
+/// saving it as empty would lose it on undo.
+fn remove_keeping(
+    state: &ShellState,
+    contained: &std::path::Path,
+    named: &cap_std::fs::Metadata,
+    command: &str,
+) -> Result<(Vec<u8>, Option<crate::state::FileMeta>)> {
+    // Only a regular file is read. Opening a FIFO would wait for a writer,
+    // and a device can be read without end.
+    if !named.is_file() {
+        anyhow::bail!("{command} refused: not a regular file");
+    }
+    let content = state.root_dir().read(contained).with_context(|| {
+        format!("{command} refused: the file cannot be read, so it could not be restored by undo")
+    })?;
+    let meta = file_meta(named);
+    state
+        .root_dir()
+        .remove_file(contained)
+        .with_context(|| format!("{command} failed"))?;
+    Ok((content, meta))
 }
 
 /// Remove a file at the specified path.
@@ -335,7 +531,7 @@ fn apply_create_file(
 pub fn rm(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
     let op = apply_rm(state, path)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {}",
@@ -355,33 +551,46 @@ pub fn rm(state: &mut ShellState, path: &str, verbose: bool) -> Result<()> {
 /// Check, execute and describe an `rm`, without recording it. The returned
 /// operation carries the deleted file's content as its undo data.
 fn apply_rm(state: &ShellState, path: &str) -> Result<Operation> {
-    let full_path = state.resolve_path(path);
-
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_delete_file(state.root(), path)?;
+    verification::verify_delete_file(state.root(), &state.rooted(path))?;
 
-    if !full_path.exists() {
-        anyhow::bail!("Path does not exist (ENOENT)");
-    }
-    if full_path.is_dir() {
+    // Look at the name itself, beneath the session root.
+    let contained = state.contained(path)?;
+    let named = match state.root_dir().symlink_metadata(&contained) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Path does not exist (ENOENT)")
+        }
+        Err(e) => return Err(e).context("rm failed"),
+    };
+    if named.is_dir() {
         anyhow::bail!("Path is a directory - use rmdir (EISDIR)");
     }
 
-    // Store content for undo (pure read of the soon-to-be-deleted file;
-    // routed through fs_pure to honour the noatime discipline). If it cannot
-    // be read it cannot be restored, so nothing is deleted: recording empty
-    // undo data would make a later undo bring the file back empty.
-    let content = crate::fs_pure::read_to_end(&full_path).with_context(|| {
-        format!(
-            "rm: cannot read '{}' to keep it for undo, so it was not deleted \
-             (use obliterate to delete it irreversibly)",
-            path
-        )
-    })?;
-
-    fs::remove_file(&full_path).context("rm failed")?;
-
-    Ok(Operation::new(OperationType::DeleteFile, path.to_string(), None).with_undo_data(content))
+    if named.is_symlink() {
+        // Removing a link removes the link, not what it points to. Undo
+        // puts the link back.
+        let target = state
+            .root_dir()
+            .read_link_contents(&contained)
+            .context("rm failed: cannot read the link")?;
+        state
+            .root_dir()
+            .remove_file(&contained)
+            .context("rm failed")?;
+        Ok(Operation::new(OperationType::Unlink, path.to_string(), None)
+            .with_undo_data(link_target_bytes(&target)))
+    } else {
+        // The content is kept for undo, with what the file was. A file that
+        // cannot be read cannot be restored, so it is not removed.
+        let (content, meta) = remove_keeping(state, &contained, &named, "rm")?;
+        let op = Operation::new(OperationType::DeleteFile, path.to_string(), None)
+            .with_undo_data(content);
+        Ok(match meta {
+            Some(meta) => op.with_undo_meta(meta),
+            None => op,
+        })
+    }
 }
 
 /// Copy a file from source to destination.
@@ -415,7 +624,7 @@ fn apply_rm(state: &ShellState, path: &str) -> Result<Operation> {
 pub fn cp(state: &mut ShellState, src: &str, dst: &str, verbose: bool) -> Result<()> {
     let op = apply_cp(state, src, dst)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -441,7 +650,7 @@ fn apply_cp(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
     let dst_path = state.resolve_path(dst);
 
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_copy_file(state.root(), src, dst)?;
+    verification::verify_copy_file(state.root(), &state.rooted(src), &state.rooted(dst))?;
 
     // Check preconditions (matching Lean 4 copyFilePrecondition)
     if !src_path.exists() {
@@ -458,40 +667,22 @@ fn apply_cp(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
         anyhow::bail!("Parent of destination does not exist (ENOENT)");
     }
 
-    // Execute operation. The destination is created exclusively, so this call
-    // owns it: a file that appeared since the checks above is never written
-    // over, and the clean-up below can only remove what was created here.
-    let mut source = fs::File::open(&src_path).context("cp failed")?;
-    let permissions = source.metadata().context("cp failed")?.permissions();
-    let mut create = fs::OpenOptions::new();
-    create.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        // Never wider than the source, even while the copy is in progress.
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        create.mode(permissions.mode() & 0o7777);
-    }
-    let mut destination = create.open(&dst_path).context("cp failed")?;
-    let copied = std::io::copy(&mut source, &mut destination)
-        .and_then(|_| destination.set_permissions(permissions));
-    if let Err(e) = copied {
-        // Whatever part of the copy landed would block a retry.
-        drop(destination);
-        let error = anyhow::Error::new(e).context("cp failed");
-        return Err(match fs::remove_file(&dst_path) {
-            Ok(()) => error,
-            Err(cleanup_error) => error.context(format!(
-                "the partial copy {} could not be removed: {}",
-                dst, cleanup_error
-            )),
-        });
-    }
+    // Execute operation. The copy is created beneath the session root, and
+    // only if nothing has the name; the source is read where it is. A copy
+    // that fails part way is removed by `copy_into`, so nothing partial is
+    // left to block a retry, and the destination is never wider than the
+    // source while the copy is in progress.
+    let contained = state.contained(dst)?;
+    crate::in_root::copy_into(&src_path, state.root_dir(), &contained)
+        .context_with_cause("cp failed")?;
 
-    // path = dst, undo_data = src path for reference
-    // Undo = delete the destination file
+    // path = dst, undo_data = src path for reference; undo deletes the copy.
+    // The source is stored relative to the session root, as the destination
+    // is. Stored as typed, a copy made in `sub` was redone from the root
+    // with the wrong source: another file of that name, or none.
     Ok(
         Operation::new(OperationType::CopyFile, dst.to_string(), None)
-            .with_undo_data(src.as_bytes().to_vec()),
+            .with_undo_data(state.rooted(src).into_bytes()),
     )
 }
 
@@ -526,7 +717,7 @@ fn apply_cp(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
 pub fn mv(state: &mut ShellState, src: &str, dst: &str, verbose: bool) -> Result<()> {
     let op = apply_mv(state, src, dst)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -551,7 +742,7 @@ fn apply_mv(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
     let dst_path = state.resolve_path(dst);
 
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_move(state.root(), src, dst)?;
+    verification::verify_move(state.root(), &state.rooted(src), &state.rooted(dst))?;
 
     // Check preconditions (matching Lean 4 movePrecondition)
     if !src_path.exists() {
@@ -572,8 +763,12 @@ fn apply_mv(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
         anyhow::bail!("Parent of destination does not exist (ENOENT)");
     }
 
-    // Execute operation
-    fs::rename(&src_path, &dst_path).context("mv failed")?;
+    // Execute operation, beneath the session root.
+    let (from, to) = (state.contained(src)?, state.contained(dst)?);
+    state
+        .root_dir()
+        .rename(&from, state.root_dir(), &to)
+        .context("mv failed")?;
 
     // Store both paths null-separated for undo:
     // path = "src\0dst" so undo can move dst back to src
@@ -608,9 +803,9 @@ fn apply_mv(state: &ShellState, src: &str, dst: &str) -> Result<Operation> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn symlink(state: &mut ShellState, target: &str, link: &str, verbose: bool) -> Result<()> {
-    let op = apply_symlink(state, target, link)?;
+    let op = apply_symlink(state, std::path::Path::new(target), link)?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} → {}",
@@ -631,11 +826,11 @@ pub fn symlink(state: &mut ShellState, target: &str, link: &str, verbose: bool) 
 
 /// Check, execute and describe an `ln -s`, without recording it. The returned
 /// operation carries the link target, which is what a redo links to.
-fn apply_symlink(state: &ShellState, target: &str, link: &str) -> Result<Operation> {
+fn apply_symlink(state: &ShellState, target: &std::path::Path, link: &str) -> Result<Operation> {
     let link_path = state.resolve_path(link);
 
     // Runtime check of the Lean 4 precondition (see verification.rs)
-    verification::verify_symlink(state.root(), target, link)?;
+    verification::verify_symlink(state.root(), &target.to_string_lossy(), &state.rooted(link))?;
 
     // Check preconditions (matching Lean 4 SymlinkPrecondition)
     if link_path.exists() || link_path.symlink_metadata().is_ok() {
@@ -646,9 +841,14 @@ fn apply_symlink(state: &ShellState, target: &str, link: &str) -> Result<Operati
         anyhow::bail!("Parent of link does not exist (ENOENT)");
     }
 
-    // Execute operation
+    // Execute operation, beneath the session root. The target is the
+    // link's content, kept as given; only where the link is made is
+    // checked.
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &link_path).context("ln -s failed")?;
+    state
+        .root_dir()
+        .symlink_contents(target, state.contained(link)?)
+        .context_with_cause("ln -s failed")?;
 
     #[cfg(not(unix))]
     anyhow::bail!("Symbolic links not supported on this platform");
@@ -656,7 +856,7 @@ fn apply_symlink(state: &ShellState, target: &str, link: &str) -> Result<Operati
     // path = link path, undo_data = target for re-creation
     Ok(
         Operation::new(OperationType::Symlink, link.to_string(), None)
-            .with_undo_data(target.as_bytes().to_vec()),
+            .with_undo_data(link_target_bytes(target)),
     )
 }
 
@@ -673,7 +873,7 @@ pub fn chmod(state: &mut ShellState, mode_str: &str, path: &str, verbose: bool) 
             .with_context(|| format!("chmod: invalid mode: '{}'", mode_str))
     })?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {:o} {}",
@@ -708,33 +908,25 @@ fn apply_chmod(
     path: &str,
     new_mode: impl FnOnce(u32) -> Result<u32>,
 ) -> Result<(Operation, u32, u32)> {
-    let file_path = state.resolve_path(path);
-
-    if !file_path.exists() && file_path.symlink_metadata().is_err() {
-        anyhow::bail!("chmod: cannot access '{}': No such file or directory", path);
-    }
+    // The file that `path` names, beneath the session root. Its mode is
+    // read for undo and changed on that same file: through a link inside
+    // the root, the file the link names.
+    let file = crate::in_root::Resolved::open(state.root_dir(), &state.contained(path)?)
+        .context_with_cause("chmod")?;
 
     // Capture current permissions for undo
     #[cfg(unix)]
-    let old_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        // Through a symbolic link, as `set_permissions` below goes: the mode
-        // to put back is the target's, not the link's own.
-        let metadata = fs::metadata(&file_path).context("chmod: failed to read metadata")?;
-        metadata.permissions().mode()
-    };
+    let old_mode = file.mode();
     #[cfg(not(unix))]
     let old_mode: u32 = 0;
+    #[cfg(not(unix))]
+    let _ = &file;
 
     let new_mode = new_mode(old_mode)?;
 
     // Apply permissions
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(new_mode);
-        fs::set_permissions(&file_path, perms).context("chmod failed")?;
-    }
+    file.set_mode(new_mode).context_with_cause("chmod failed")?;
     #[cfg(not(unix))]
     anyhow::bail!("chmod not supported on this platform");
 
@@ -845,7 +1037,7 @@ pub fn chown(state: &mut ShellState, owner_str: &str, path: &str, verbose: bool)
         parse_chown_spec(owner_str, old_uid, old_gid)
     })?;
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} {}",
@@ -882,25 +1074,20 @@ fn apply_chown(
     path: &str,
     new_owner: impl FnOnce(u32, u32) -> Result<(u32, u32)>,
 ) -> Result<(Operation, (u32, u32))> {
-    let file_path = state.resolve_path(path);
-
-    if !file_path.exists() && file_path.symlink_metadata().is_err() {
-        anyhow::bail!("chown: cannot access '{}': No such file or directory", path);
-    }
+    // The file that `path` names, beneath the session root. Its owner is
+    // read for undo and changed on that same file: through a link inside
+    // the root, the file the link names.
+    let file = crate::in_root::Resolved::open(state.root_dir(), &state.contained(path)?)
+        .context_with_cause("chown")?;
 
     // Capture current ownership for undo
-    use std::os::unix::fs::MetadataExt;
-    // Through a symbolic link, as `chown` below goes: the owner to put back
-    // is the target's, not the link's own.
-    let metadata = fs::metadata(&file_path).context("chown: failed to read metadata")?;
-    let old_uid = metadata.uid();
-    let old_gid = metadata.gid();
+    let (old_uid, old_gid) = file.owner();
 
     let (new_uid, new_gid) = new_owner(old_uid, old_gid)?;
 
-    // Apply ownership via libc
-    std::os::unix::fs::chown(&file_path, Some(new_uid), Some(new_gid))
-        .map_err(|e| anyhow::anyhow!("chown failed: {}", e))?;
+    // Apply ownership
+    file.set_owner(new_uid, new_gid)
+        .context_with_cause("chown failed")?;
 
     // Old uid:gid is the undo data
     let undo_str = format!("{}:{}", old_uid, old_gid);
@@ -959,6 +1146,39 @@ fn parse_chown_spec(spec: &str, current_uid: u32, current_gid: u32) -> Result<(u
     Ok((uid, gid))
 }
 
+/// Refuse to reverse `ops` if a background job holds one of them.
+///
+/// A background job writes through the files its redirections opened for
+/// as long as it runs. Undoing one of those redirections while it ran put
+/// the old content back, and the job then wrote over it: the undo reported
+/// success and did not hold. Such a job holds the records until it has
+/// ended (see [`crate::job::JobTable::holder_of`]), and nothing is reversed
+/// until then.
+///
+/// `command` names the command for the message; `nothing` says what was
+/// not done.
+fn refuse_held_operations(
+    state: &mut ShellState,
+    ops: &[Operation],
+    command: &str,
+    nothing: &str,
+) -> Result<()> {
+    // A job whose processes have all ended is collected now, and holds
+    // nothing after that.
+    state.reap_jobs();
+    for op in ops {
+        if let Some(job) = state.jobs.holder_of(op.id) {
+            anyhow::bail!(
+                "{command}: job [{}] is still running and can write to {} again; \
+                 {nothing}. Wait for the job to end, then try again",
+                job.id,
+                op.path
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Undo the last N operations.
 ///
 /// Reverses operations in reverse order, executing their inverse operations.
@@ -992,6 +1212,7 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         println!("{}", "Nothing to undo".bright_yellow());
         return Ok(());
     }
+    refuse_held_operations(state, &ops_to_undo, "undo", "nothing was undone")?;
 
     for op in &ops_to_undo {
         // Check if operation is reversible
@@ -1005,7 +1226,20 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
             continue;
         };
 
-        let path = state.resolve_path(&op.path);
+        let path = state.resolve_op_path(&op.path);
+        // The recorded path beneath the session root. Every change below
+        // goes through the handle on the root: a directory in the path that
+        // has been replaced by a link out of the root since is refused.
+        // Moves validate their two recorded paths in their own arm. Variable
+        // operations carry a variable name and perform no filesystem mutation.
+        let in_root = if matches!(
+            inverse_type,
+            OperationType::Move | OperationType::SetVariable | OperationType::UnsetVariable
+        ) {
+            std::path::PathBuf::new()
+        } else {
+            state.contained_abs(&path)?
+        };
 
         // Read what this undo is about to replace, so redo can put it back.
         let redo_data = capture_redo_data(state, op);
@@ -1013,21 +1247,39 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         // Execute inverse operation
         match inverse_type {
             OperationType::Rmdir => {
-                fs::remove_dir(&path).context("Undo mkdir failed")?;
+                state
+                    .root_dir()
+                    .remove_dir(&in_root)
+                    .context_with_cause("Undo mkdir failed")?;
             }
             OperationType::Mkdir => {
-                fs::create_dir(&path).context("Undo rmdir failed")?;
+                state
+                    .root_dir()
+                    .create_dir(&in_root)
+                    .context_with_cause("Undo rmdir failed")?;
             }
             OperationType::DeleteFile => {
-                fs::remove_file(&path).context("Undo touch failed")?;
+                state
+                    .root_dir()
+                    .remove_file(&in_root)
+                    .context_with_cause("Undo touch failed")?;
             }
             OperationType::CreateFile => {
-                let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                write_regular(&path, &content).context("Undo rm failed")?;
+                // A record with no content cannot put the file back. An
+                // empty file in its place would look like a restore.
+                let content = op
+                    .undo_data
+                    .as_deref()
+                    .context("Undo rm failed: the record holds no content")?;
+                restore_removed_file(state, &op.path, content, op.undo_meta.as_ref())
+                    .context("Undo rm failed")?;
             }
             OperationType::WriteFile => {
-                let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                write_regular(&path, &content).context("Undo write failed")?;
+                let content = op
+                    .undo_data
+                    .as_deref()
+                    .context("Undo write failed: the record holds no content")?;
+                restore_content(state, &op.path, content).context("Undo write failed")?;
             }
             OperationType::FileAppended => {
                 // Undo append: truncate file to original size
@@ -1038,9 +1290,16 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 let original_size =
                     u64::from_le_bytes(size_bytes[..8].try_into().context("Invalid size data")?);
 
-                let file = open_regular_for_write(&path, false)
-                    .context("Failed to open file for truncation")?;
-                cut_back_to(&file, original_size).context("Undo append (truncate) failed")?;
+                // Checked as a redirection's target is: a regular file with
+                // no other name, whose other names could lie outside the
+                // session root. Cut back only: a file already shorter than
+                // the original size is not grown with zero bytes.
+                let file =
+                    crate::redirection::open_checked_target(state.root_dir(), &in_root, &path)
+                        .context_with_cause("Failed to open file for truncation")?
+                        .into_std();
+                cut_back_to(&file, original_size)
+                    .context_with_cause("Undo append (truncate) failed")?;
             }
             OperationType::Move => {
                 // Undo move = move it back (dst -> src)
@@ -1048,24 +1307,32 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 if parts.len() != 2 {
                     anyhow::bail!("Invalid move operation record");
                 }
-                let src_path = state.resolve_path(parts[0]);
-                let dst_path = state.resolve_path(parts[1]);
-                fs::rename(&dst_path, &src_path).context("Undo mv failed")?;
+                let src = state.contained_abs(&state.resolve_op_path(parts[0]))?;
+                let dst = state.contained_abs(&state.resolve_op_path(parts[1]))?;
+                state
+                    .root_dir()
+                    .rename(&dst, state.root_dir(), &src)
+                    .context_with_cause("Undo mv failed")?;
             }
             OperationType::Unlink => {
                 // Undo symlink = remove the symlink
-                fs::remove_file(&path).context("Undo ln -s failed")?;
+                state
+                    .root_dir()
+                    .remove_file(&in_root)
+                    .context_with_cause("Undo ln -s failed")?;
             }
             OperationType::Symlink => {
                 // Undo unlink = re-create the symlink
                 let target = op
                     .undo_data
                     .as_ref()
-                    .map(|d| String::from_utf8_lossy(d).to_string())
+                    .map(|d| link_target_from_bytes(d))
                     .context("Missing symlink target for undo")?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &path)
-                    .context("Undo unlink (re-create symlink) failed")?;
+                state
+                    .root_dir()
+                    .symlink_contents(&target, &in_root)
+                    .context_with_cause("Undo unlink (re-create symlink) failed")?;
                 #[cfg(not(unix))]
                 anyhow::bail!("Symbolic links not supported on this platform");
             }
@@ -1106,11 +1373,11 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 let old_mode =
                     u32::from_le_bytes(mode_bytes[..4].try_into().context("Invalid mode data")?);
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = fs::Permissions::from_mode(old_mode);
-                    fs::set_permissions(&path, perms).context("Undo chmod failed")?;
-                }
+                crate::in_root::Resolved::open(state.root_dir(), &in_root)
+                    .and_then(|file| file.set_mode(old_mode))
+                    .context_with_cause("Undo chmod failed")?;
+                #[cfg(not(unix))]
+                let _ = old_mode;
             }
             OperationType::Chown => {
                 // Undo chown = restore previous uid:gid from undo_data
@@ -1124,8 +1391,9 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                     let parts: Vec<&str> = uid_gid_str.splitn(2, ':').collect();
                     let uid: u32 = parts[0].parse().context("Invalid uid")?;
                     let gid: u32 = parts[1].parse().context("Invalid gid")?;
-                    std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-                        .map_err(|e| anyhow::anyhow!("Undo chown failed: {}", e))?;
+                    crate::in_root::Resolved::open(state.root_dir(), &in_root)
+                        .and_then(|file| file.set_owner(uid, gid))
+                        .context_with_cause("Undo chown failed")?;
                 }
             }
             OperationType::FileTruncated | OperationType::CopyFile => {
@@ -1150,7 +1418,10 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
         let undo_id = undo_op.id;
         let orig_id = op.id;
 
-        state.mark_undone(orig_id, undo_id);
+        // The mark is made in this session whether or not it could be
+        // saved, so the redo entry gets its data either way; a failure to
+        // save is reported after that.
+        let marked = state.mark_undone(orig_id, undo_id);
         if let Some(RedoData::OverLimit { size, limit }) = redo_data {
             eprintln!(
                 "{} {} was {} bytes, over the {} byte {} limit: this undo cannot be redone",
@@ -1174,6 +1445,7 @@ pub fn undo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
                 entry.redo_data = redo_data;
             }
         }
+        marked?;
 
         println!(
             "{} {} {} {} {}",
@@ -1248,29 +1520,59 @@ pub fn redo(state: &mut ShellState, count: usize, verbose: bool) -> Result<()> {
 
         // Re-apply through the same path the original command took, so the
         // new record carries freshly captured undo data.
-        let new_op = match reapply(state, &op) {
+        let mut new_op = match reapply(state, &op) {
             Ok(new_op) => new_op,
             Err(e) => {
-                // The operation was not re-applied: keep the entry so redo
-                // can be retried once whatever blocked it is resolved.
-                state.redo_stack.push_front(op);
+                // Nothing was redone. Keep the entry, so that the redo can
+                // be tried again once the cause is fixed. An entry of a kind
+                // that can never be redone is dropped, or it would block the
+                // ones behind it for the rest of the session.
+                if !matches!(
+                    op.op_type,
+                    OperationType::HardwareErase | OperationType::Obliterate
+                ) {
+                    state.redo_stack.push_front(op);
+                }
                 return Err(e);
             }
         };
-        let new_id = new_op.id;
-        state.record_redo_operation(new_op);
+        // `reapply` was given the recorded path in a form that resolves
+        // under the session root whatever the working directory is; the
+        // record itself keeps the recorded, root-relative path.
+        new_op.path = op.path.clone();
+        // The change is made, so the entry is used up, whether or not the
+        // record can be saved. Put back, it would be redone a second time.
+        record_redo(state, &op, new_op, verbose)?;
+    }
 
-        println!(
-            "{} {} {}",
-            format!("[op:{}]", &new_id.to_string()[..8]).bright_black(),
-            "redo".bright_cyan(),
-            op.path
-        );
+    Ok(())
+}
 
-        if verbose {
-            let proof = op.op_type.proof_reference();
-            println!("    {} {}", "Proof:".bright_black(), proof.format_short());
-        }
+/// Record a redone change, and report it.
+///
+/// # Errors
+///
+/// Returns [`crate::state::NotRecorded`] if the record could not be saved.
+/// The change is made all the same.
+fn record_redo(
+    state: &mut ShellState,
+    op: &Operation,
+    record: Operation,
+    verbose: bool,
+) -> Result<()> {
+    let new_id = record.id;
+    state.record_redo_operation(record)?;
+
+    println!(
+        "{} {} {}",
+        format!("[op:{}]", &new_id.to_string()[..8]).bright_black(),
+        "redo".bright_cyan(),
+        op.path
+    );
+
+    if verbose {
+        let proof = op.op_type.proof_reference();
+        println!("    {} {}", "Proof:".bright_black(), proof.format_short());
     }
 
     Ok(())
@@ -1304,36 +1606,6 @@ fn redo_capture_limit(state: &ShellState) -> Option<u64> {
     parse_redo_capture_limit(setting.as_deref())
 }
 
-/// Open `path` for writing without blocking, and only if it is a regular
-/// file. A FIFO in its place gives an error at once (`ENXIO` with no reader,
-/// "not a regular file" otherwise) instead of waiting. `create` makes the
-/// file if it is missing; nothing is truncated.
-fn open_regular_for_write(path: &std::path::Path, create: bool) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(create);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-/// Replace the content of the regular file at `path` (made if missing) with
-/// `content`, like `fs::write`, but without blocking on a FIFO in its place.
-fn write_regular(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    let mut file = open_regular_for_write(path, true)?;
-    file.set_len(0)?;
-    file.write_all(content)
-}
-
 /// Cut `file` back to `size` bytes to reverse an append. A file that is
 /// already that short or shorter is left alone: `set_len` would grow it with
 /// zero bytes that were never in it.
@@ -1364,6 +1636,47 @@ fn read_within_limit(
     Ok((content.len() as u64 <= limit).then_some(content))
 }
 
+/// Open the regular file a history record names, beneath the session root,
+/// for reading without blocking: a FIFO in its place gives an error at once
+/// instead of waiting for a writer, and anything that is not a regular file
+/// is refused. On Linux the read does not change the access time where the
+/// kernel allows that (see [`crate::fs_pure`]).
+fn open_recorded_regular(state: &ShellState, recorded: &str) -> std::io::Result<fs::File> {
+    let contained = state
+        .contained_abs(&state.resolve_op_path(recorded))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use cap_std::fs::OpenOptionsExt;
+        let mut pure = options.clone();
+        pure.custom_flags(libc::O_NONBLOCK | libc::O_NOATIME);
+        match state.root_dir().open_with(&contained, &pure) {
+            // Not the owner: the kernel refuses the flag. Open without it.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
+                state.root_dir().open_with(&contained, &options)?
+            }
+            other => other?,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = state.root_dir().open_with(&contained, &options)?;
+    let file = file.into_std();
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Read the state an undo of `op` is about to replace.
 ///
 /// `undo_data` holds the state before an operation; redo needs the state after
@@ -1375,7 +1688,6 @@ fn read_within_limit(
 /// File content is held in memory until the redo stack is cleared, so content
 /// larger than the capture limit is not kept; redo of that entry then says so.
 fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
-    let path = state.resolve_path(&op.path);
     let limit = redo_capture_limit(state);
     // Read what is left of `file`, or say that it is over the limit. `skip` is
     // how many bytes at the start of the file are not part of the capture.
@@ -1406,7 +1718,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
         OperationType::CreateFile => {
             // Undo deletes this file, so its mode goes with its content.
             let capture = || -> std::io::Result<RedoData> {
-                let file = crate::fs_pure::open_pure_regular(&path)?;
+                let file = open_recorded_regular(state, &op.path)?;
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
@@ -1422,7 +1734,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
             Some(capture().unwrap_or_else(|e| RedoData::NotCaptured(e.to_string())))
         }
         OperationType::FileTruncated | OperationType::WriteFile => {
-            let capture = || read(crate::fs_pure::open_pure_regular(&path)?, 0);
+            let capture = || read(open_recorded_regular(state, &op.path)?, 0);
             Some(capture().unwrap_or_else(|e| RedoData::NotCaptured(e.to_string())))
         }
         OperationType::FileAppended => {
@@ -1430,7 +1742,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
             let original_size =
                 u64::from_le_bytes(op.undo_data.as_ref()?.get(..8)?.try_into().ok()?);
             let capture = || -> std::io::Result<RedoData> {
-                let mut file = crate::fs_pure::open_pure_regular(&path)?;
+                let mut file = open_recorded_regular(state, &op.path)?;
                 file.seek(SeekFrom::Start(original_size))?;
                 Ok(match read(file, original_size)? {
                     RedoData::Content(appended) => RedoData::Appended(appended),
@@ -1442,10 +1754,13 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
         OperationType::Chmod => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                // Through a symbolic link, as `chmod` itself goes.
-                let mode = fs::metadata(&path).ok()?.permissions().mode();
-                Some(RedoData::Mode(mode))
+                // The file `chmod` itself would change, beneath the root:
+                // through a link inside the root, the file the link names.
+                let contained = state
+                    .contained_abs(&state.resolve_op_path(&op.path))
+                    .ok()?;
+                let file = crate::in_root::Resolved::open(state.root_dir(), &contained).ok()?;
+                Some(RedoData::Mode(file.mode()))
             }
             #[cfg(not(unix))]
             None
@@ -1453,13 +1768,12 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
         OperationType::Chown => {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
-                // Through a symbolic link, as `chown` itself goes.
-                let metadata = fs::metadata(&path).ok()?;
-                Some(RedoData::Owner {
-                    uid: metadata.uid(),
-                    gid: metadata.gid(),
-                })
+                let contained = state
+                    .contained_abs(&state.resolve_op_path(&op.path))
+                    .ok()?;
+                let file = crate::in_root::Resolved::open(state.root_dir(), &contained).ok()?;
+                let (uid, gid) = file.owner();
+                Some(RedoData::Owner { uid, gid })
             }
             #[cfg(not(unix))]
             None
@@ -1514,7 +1828,12 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
             op.path
         ),
     };
-    // The text an operation keeps in `undo_data` (cp source, ln -s target).
+    // Recorded paths are relative to the session root. The `apply_*`
+    // functions take a path as typed, so a recorded path is given in the
+    // form that resolves under the root whatever the working directory is
+    // now; `redo` puts the recorded path back on the new record.
+    let typed = |recorded: &str| format!("/{recorded}");
+    // The text an operation keeps in `undo_data` (the cp source).
     let recorded_text = |what: &str| -> Result<String> {
         op.undo_data
             .as_ref()
@@ -1523,8 +1842,8 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
     };
 
     match op.op_type {
-        OperationType::Mkdir => apply_mkdir(state, &op.path),
-        OperationType::Rmdir => apply_rmdir(state, &op.path),
+        OperationType::Mkdir => apply_mkdir(state, &typed(&op.path)),
+        OperationType::Rmdir => apply_rmdir(state, &typed(&op.path)),
         OperationType::CreateFile => {
             // Empty for `touch`; the redirected output for a file `>` created.
             // Anything but captured content is refused: recreating the file
@@ -1532,36 +1851,42 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
             let Some(RedoData::Created { content, mode }) = &op.redo_data else {
                 return Err(missing());
             };
-            apply_create_file(state, &op.path, content, *mode)
+            apply_create_file(state, &typed(&op.path), content, *mode)
         }
-        OperationType::DeleteFile => apply_rm(state, &op.path),
+        OperationType::DeleteFile => apply_rm(state, &typed(&op.path)),
         OperationType::WriteFile | OperationType::FileTruncated => {
             let Some(RedoData::Content(content)) = &op.redo_data else {
                 return Err(missing());
             };
-            apply_replace_content(state, op.op_type, &op.path, content)
+            apply_replace_content(state, op.op_type, &typed(&op.path), content)
         }
         OperationType::FileAppended => {
             let Some(RedoData::Appended(appended)) = &op.redo_data else {
                 return Err(missing());
             };
-            apply_append(state, &op.path, appended)
+            apply_append(state, &typed(&op.path), appended)
         }
         OperationType::CopyFile => {
             let src = recorded_text("source path")?;
-            apply_cp(state, &src, &op.path)
+            apply_cp(state, &typed(&src), &typed(&op.path))
         }
         OperationType::Move => {
             let Some((src, dst)) = op.path.split_once('\0') else {
                 anyhow::bail!("Invalid move operation record for redo");
             };
-            apply_mv(state, src, dst)
+            apply_mv(state, &typed(src), &typed(dst))
         }
         OperationType::Symlink => {
-            let target = recorded_text("symlink target")?;
-            apply_symlink(state, &target, &op.path)
+            // The target is the link's content, kept as bytes: it need not
+            // be text, and it is not resolved against anything.
+            let target = op
+                .undo_data
+                .as_ref()
+                .map(|d| link_target_from_bytes(d))
+                .context("Missing symlink target for redo")?;
+            apply_symlink(state, &target, &typed(&op.path))
         }
-        OperationType::Unlink => apply_unlink(state, &op.path),
+        OperationType::Unlink => apply_unlink(state, &typed(&op.path)),
         OperationType::SetVariable => {
             let Some(RedoData::Variable { value, exported }) = &op.redo_data else {
                 return Err(missing());
@@ -1587,7 +1912,7 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
             let Some(RedoData::Mode(mode)) = op.redo_data else {
                 return Err(missing());
             };
-            apply_chmod(state, &op.path, |_| Ok(mode)).map(|(new_op, _, _)| new_op)
+            apply_chmod(state, &typed(&op.path), |_| Ok(mode)).map(|(new_op, _, _)| new_op)
         }
         OperationType::Chown => {
             let Some(RedoData::Owner { uid, gid }) = op.redo_data else {
@@ -1595,7 +1920,7 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
             };
             #[cfg(unix)]
             {
-                apply_chown(state, &op.path, |_, _| Ok((uid, gid))).map(|(new_op, _)| new_op)
+                apply_chown(state, &typed(&op.path), |_, _| Ok((uid, gid))).map(|(new_op, _)| new_op)
             }
             #[cfg(not(unix))]
             {
@@ -1623,13 +1948,17 @@ fn apply_replace_content(
     path: &str,
     content: &[u8],
 ) -> Result<Operation> {
-    let full_path = state.resolve_path(path);
-    if !full_path.is_file() {
-        anyhow::bail!("Cannot redo {}: {} is not a file", op_type, path);
-    }
-
-    let mut file = crate::fs_pure::open_pure_read_write(&full_path)
-        .with_context(|| format!("Redo {} failed", op_type))?;
+    // Opened beneath the session root and checked while open, as a
+    // redirection's target is: a regular file with no other name, whose
+    // other names could lie outside the root.
+    let contained = state.contained(path)?;
+    let mut file = crate::redirection::open_checked_target(
+        state.root_dir(),
+        &contained,
+        &state.resolve_path(path),
+    )
+    .with_context(|| format!("Redo {} failed", op_type))?
+    .into_std();
     match replace_through(&mut file, content) {
         Ok(original) => {
             Ok(Operation::new(op_type, path.to_string(), None).with_undo_data(original))
@@ -1760,15 +2089,35 @@ fn cut_back_if_unchanged(
 }
 
 fn apply_append(state: &ShellState, path: &str, appended: &[u8]) -> Result<Operation> {
-    let full_path = state.resolve_path(path);
-    if !full_path.is_file() {
+    // Opened for appending beneath the session root, without blocking on a
+    // FIFO in its place, and checked while open as a redirection's target
+    // is: a regular file with no other name.
+    let contained = state.contained(path)?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = state
+        .root_dir()
+        .open_with(&contained, &options)
+        .context("Redo append failed")?;
+    let meta = file.metadata().context("Redo append failed")?;
+    if !meta.is_file() {
         anyhow::bail!("Cannot redo append: {} is not a file", path);
     }
-
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(&full_path)
-        .context("Redo append failed")?;
+    let links = cap_fs_ext::MetadataExt::nlink(&meta);
+    if links > 1 {
+        anyhow::bail!(
+            "Cannot redo append to {}: the file has {} hard links, and writing to it \
+             would change the data under its other names too",
+            path,
+            links
+        );
+    }
+    let mut file = file.into_std();
     let original_size = append_through(&mut file, appended).map_err(|failure| {
         let error = anyhow::Error::new(failure.error).context("Redo append failed");
         match failure.cleanup {
@@ -1789,14 +2138,19 @@ fn apply_append(state: &ShellState, path: &str, appended: &[u8]) -> Result<Opera
 /// Remove a symbolic link and describe it, without recording it. The returned
 /// `Unlink` operation carries the link's target as its undo data.
 fn apply_unlink(state: &ShellState, path: &str) -> Result<Operation> {
-    let full_path = state.resolve_path(path);
-    let target = fs::read_link(&full_path)
+    let contained = state.contained(path)?;
+    let target = state
+        .root_dir()
+        .read_link_contents(&contained)
         .with_context(|| format!("Cannot redo unlink: {} is not a symbolic link", path))?;
-    fs::remove_file(&full_path).context("Redo unlink failed")?;
+    state
+        .root_dir()
+        .remove_file(&contained)
+        .context("Redo unlink failed")?;
 
     Ok(
         Operation::new(OperationType::Unlink, path.to_string(), None)
-            .with_undo_data(target.to_string_lossy().as_bytes().to_vec()),
+            .with_undo_data(link_target_bytes(&target)),
     )
 }
 
@@ -1941,18 +2295,73 @@ pub fn commit_transaction(state: &mut ShellState) -> Result<()> {
     Ok(())
 }
 
-/// Rollback the current transaction, reversing all operations atomically.
+/// Why `op` cannot be reversed, as far as its record alone shows: it has no
+/// inverse, or the data its inverse needs was not recorded.
 ///
-/// Undoes all operations in the active transaction started with [`begin_transaction`].
-/// Operations are reversed in LIFO order. Reports partial failures if any rollback fails.
+/// This does not look at the disk. A reversal can still fail for a reason
+/// only the filesystem knows (a file removed by another program, say);
+/// [`rollback_transaction`] then leaves the transaction open.
+fn rollback_blocker(op: &crate::state::Operation) -> Option<String> {
+    let Some(inverse) = op.op_type.inverse() else {
+        return Some(format!("{} cannot be reversed", op.op_type));
+    };
+    let undo = op.undo_data.as_deref();
+    let blocked = match inverse {
+        OperationType::FileAppended => undo.is_none_or(|data| data.len() < 8),
+        OperationType::Chmod => undo.is_none_or(|data| data.len() < 4),
+        OperationType::Chown => undo.is_none_or(|data| {
+            let text = String::from_utf8_lossy(data);
+            let mut parts = text.splitn(2, ':');
+            let valid = |part: Option<&str>| part.is_some_and(|p| p.parse::<u32>().is_ok());
+            !(valid(parts.next()) && valid(parts.next()))
+        }),
+        OperationType::Symlink => undo.is_none(),
+        OperationType::Move => !op.path.contains('\0'),
+        // Restoring a removed file, or a file's earlier content, needs that
+        // content. Without it the reversal would write an empty file.
+        OperationType::CreateFile | OperationType::WriteFile => undo.is_none(),
+        // Restoring a variable needs its earlier value, in the form the
+        // shell saved it. Anything else would be read as "it was unset".
+        OperationType::SetVariable => undo.is_none_or(|data| {
+            serde_json::from_slice::<Option<crate::state::VariableValue>>(data).is_err()
+        }),
+        _ => false,
+    };
+    blocked.then(|| {
+        format!(
+            "the data needed to reverse this {} was not recorded",
+            op.op_type
+        )
+    })
+}
+
+/// Rollback the current transaction, reversing its operations.
+///
+/// Undoes the operations of the active transaction started with
+/// [`begin_transaction`], newest first. Each operation is marked undone as
+/// soon as it has been reversed, so a later `undo` does not try to reverse
+/// it again and an interrupted rollback can be resumed. Operations already
+/// undone inside the transaction are left alone.
+///
+/// Before anything is reversed, every operation is checked: if one has no
+/// inverse (`obliterate`, for example) or lacks the data its inverse needs,
+/// the rollback is refused and nothing is changed. That check reads only
+/// the operation records, not the disk.
+///
+/// If an earlier change could not be saved, rollback saves it first. If
+/// the state still cannot be written, nothing is reversed: the saved state
+/// is never let fall more than one change behind the disk.
+///
+/// The transaction is closed only when every operation has been reversed.
+/// If a reversal fails on the disk, the transaction stays open: run
+/// `rollback` again once the cause is fixed, or `commit` to keep what
+/// remains.
 ///
 /// # Arguments
 /// * `state` - Mutable shell state for transaction management
 ///
 /// # Errors
-/// Returns error if:
-/// - No active transaction
-/// - Rollback operations fail (reports which operations failed)
+/// Returns error if an operation could not be reversed (reports which).
 ///
 /// # Examples
 /// ```no_run
@@ -1966,50 +2375,169 @@ pub fn commit_transaction(state: &mut ShellState) -> Result<()> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
+    // A change may be made on the disk but missing from the saved state:
+    // the last reversal of a rollback that stopped, or the close of one
+    // that finished. Save it before anything else. Reversing more while the
+    // saved state is behind would put it further behind; and a rollback
+    // whose close could not be saved is saved by running it again.
+    match state.save_pending() {
+        Ok(true) => println!(
+            "{}",
+            "Saved the changes that could not be saved before".bright_green()
+        ),
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!(
+                "{} the saved state is behind the disk, and it still cannot be \
+                 written ({e:#}). Nothing was reversed.",
+                "Rollback refused:".bright_red()
+            );
+            anyhow::bail!(
+                "Transaction rollback refused: the saved state could not be written. \
+                 Nothing was reversed"
+            )
+        }
+    }
+
+    let Some(txn_id) = state.active_transaction.as_ref().map(|txn| txn.id) else {
+        println!("{}", "Nothing to rollback".bright_yellow());
+        return Ok(());
+    };
+
+    // Every operation of the transaction must still be in the history.
+    // The history size limit does not drop the operations of an open
+    // transaction, so this holds for a state this version wrote. It is
+    // checked all the same, for a state that came from somewhere else:
+    // reversing only what is left and then closing the transaction would
+    // leave the missing ones in place behind a transaction recorded as
+    // rolled back.
+    //
+    // The history is indexed once. Looking each operation up by a scan of
+    // the history took time that grew with the square of the transaction,
+    // and an open transaction can now be longer than the history limit.
+    let dropped = state.active_transaction.as_ref().map_or(0, |txn| {
+        let present: std::collections::HashSet<uuid::Uuid> =
+            state.history.iter().map(|op| op.id).collect();
+        txn.operations
+            .iter()
+            .filter(|id| !present.contains(id))
+            .count()
+    });
+    if dropped > 0 {
+        eprintln!(
+            "{} {} of this transaction's operations are no longer in the history, \
+             so it cannot be rolled back. Nothing was changed. Commit to close \
+             the transaction.",
+            "Rollback refused:".bright_red(),
+            dropped
+        );
+        anyhow::bail!(
+            "Transaction rollback refused: {dropped} operations are no longer in the history"
+        )
+    }
+
     let ops: Vec<_> = state
         .current_transaction_ops()
         .iter()
+        .filter(|o| !o.undone)
         .map(|o| (*o).clone())
         .collect();
 
     if ops.is_empty() {
+        // Nothing to reverse, but the transaction must not stay open.
+        close_rolled_back(state)?;
         println!("{}", "Nothing to rollback".bright_yellow());
         return Ok(());
     }
+    refuse_held_operations(state, &ops, "rollback", "nothing was rolled back")?;
 
-    // Collect rollback failures
+    // Check first: if any operation is known not to be reversible, refuse
+    // the whole rollback before touching the disk, so a transaction is
+    // never left half rolled back for a reason that was knowable.
+    let blockers: Vec<(&str, String)> = ops
+        .iter()
+        .filter_map(|op| rollback_blocker(op).map(|why| (op.path.as_str(), why)))
+        .collect();
+    if !blockers.is_empty() {
+        eprintln!(
+            "{} {} of {} operations cannot be reversed. Nothing was changed.",
+            "Rollback refused:".bright_red(),
+            blockers.len(),
+            ops.len()
+        );
+        for (path, why) in &blockers {
+            eprintln!("  {} {}: {}", "Blocked:".bright_red(), path, why);
+        }
+        eprintln!("The transaction is still open. Commit to keep its operations.");
+        anyhow::bail!(
+            "Transaction rollback refused: {}/{} operations cannot be reversed",
+            blockers.len(),
+            ops.len()
+        )
+    }
+
+    // The failure that stopped the rollback, if any, and how many
+    // operations were reversed before it.
     let mut failed_rollbacks: Vec<(String, String)> = Vec::new();
+    let mut reversed = 0usize;
+    // Set when a reversal was done on the disk but could not be saved.
+    let mut unsaved = false;
 
     // Undo all operations in reverse order
     for op in ops.iter().rev() {
         if let Some(inverse_type) = op.op_type.inverse() {
-            let path = state.resolve_path(&op.path);
+            let path = state.resolve_op_path(&op.path);
 
+            // Every change below goes through the handle on the session
+            // root: a directory in the path that has been replaced by a link
+            // out of the root since is refused.
+            let root = state.root_dir();
             let result = match inverse_type {
-                OperationType::Rmdir => fs::remove_dir(&path).context("Failed to remove directory"),
-                OperationType::Mkdir => fs::create_dir(&path).context("Failed to create directory"),
-                OperationType::DeleteFile => {
-                    fs::remove_file(&path).context("Failed to remove file")
-                }
-                OperationType::CreateFile => {
-                    let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                    fs::write(&path, content).context("Failed to restore file")
-                }
-                OperationType::WriteFile => {
-                    let content = op.undo_data.as_ref().cloned().unwrap_or_default();
-                    fs::write(&path, content).context("Failed to restore file content")
-                }
+                OperationType::Rmdir => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.remove_dir(in_root)?))
+                    .context_with_cause("Failed to remove directory"),
+                OperationType::Mkdir => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.create_dir(in_root)?))
+                    .context_with_cause("Failed to create directory"),
+                OperationType::DeleteFile => state
+                    .contained_abs(&path)
+                    .and_then(|in_root| Ok(root.remove_file(in_root)?))
+                    .context_with_cause("Failed to remove file"),
+                OperationType::CreateFile => op
+                    .undo_data
+                    .as_deref()
+                    .context("Failed to restore file: the record holds no content")
+                    .and_then(|content| {
+                        restore_removed_file(state, &op.path, content, op.undo_meta.as_ref())
+                            .context("Failed to restore file")
+                    }),
+                OperationType::WriteFile => op
+                    .undo_data
+                    .as_deref()
+                    .context("Failed to restore file content: the record holds no content")
+                    .and_then(|content| {
+                        restore_content(state, &op.path, content)
+                            .context("Failed to restore file content")
+                    }),
                 OperationType::FileAppended => {
                     // Rollback append: truncate file to original size
                     if let Some(size_bytes) = op.undo_data.as_ref() {
                         if let Ok(size_array) = size_bytes[..8].try_into() {
                             let original_size = u64::from_le_bytes(size_array);
-                            use std::fs::OpenOptions;
-                            OpenOptions::new()
-                                .write(true)
-                                .open(&path)
-                                .and_then(|file| cut_back_to(&file, original_size))
-                                .context("Failed to truncate file")
+                            // Checked as a redirection's target is: a
+                            // regular file with no other name. Cut back
+                            // only, never grown with zero bytes.
+                            state
+                                .contained_abs(&path)
+                                .and_then(|in_root| {
+                                    crate::redirection::open_checked_target(root, &in_root, &path)
+                                })
+                                .and_then(|file| {
+                                    Ok(cut_back_to(&file.into_std(), original_size)?)
+                                })
+                                .context_with_cause("Failed to truncate file")
                         } else {
                             Err(anyhow::anyhow!("Invalid size data in undo_data"))
                         }
@@ -2021,25 +2549,32 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                     // Rollback move: move it back (dst -> src)
                     let parts: Vec<&str> = op.path.splitn(2, '\0').collect();
                     if parts.len() == 2 {
-                        let src_path = state.resolve_path(parts[0]);
-                        let dst_path = state.resolve_path(parts[1]);
-                        fs::rename(&dst_path, &src_path).context("Failed to undo move")
+                        let src = state.contained_abs(&state.resolve_op_path(parts[0]));
+                        let dst = state.contained_abs(&state.resolve_op_path(parts[1]));
+                        src.and_then(|src| Ok((src, dst?)))
+                            .and_then(|(src, dst)| Ok(root.rename(dst, root, src)?))
+                            .context_with_cause("Failed to undo move")
                     } else {
                         Err(anyhow::anyhow!("Invalid move operation record"))
                     }
                 }
                 OperationType::Unlink => {
                     // Rollback symlink: remove the symlink
-                    fs::remove_file(&path).context("Failed to remove symlink")
+                    state
+                        .contained_abs(&path)
+                        .and_then(|in_root| Ok(root.remove_file(in_root)?))
+                        .context_with_cause("Failed to remove symlink")
                 }
                 OperationType::Symlink => {
                     // Rollback unlink: re-create the symlink
                     if let Some(target_bytes) = op.undo_data.as_ref() {
-                        let target = String::from_utf8_lossy(target_bytes).to_string();
+                        let target = link_target_from_bytes(target_bytes);
                         #[cfg(unix)]
                         {
-                            std::os::unix::fs::symlink(&target, &path)
-                                .context("Failed to re-create symlink")
+                            state
+                                .contained_abs(&path)
+                                .and_then(|in_root| Ok(root.symlink_contents(&target, in_root)?))
+                                .context_with_cause("Failed to re-create symlink")
                         }
                         #[cfg(not(unix))]
                         {
@@ -2088,10 +2623,13 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                             let old_mode = u32::from_le_bytes(bytes);
                             #[cfg(unix)]
                             {
-                                use std::os::unix::fs::PermissionsExt;
-                                let perms = fs::Permissions::from_mode(old_mode);
-                                fs::set_permissions(&path, perms)
-                                    .context("Failed to restore permissions")
+                                state
+                                    .contained_abs(&path)
+                                    .and_then(|in_root| {
+                                        crate::in_root::Resolved::open(root, &in_root)
+                                    })
+                                    .and_then(|file| file.set_mode(old_mode))
+                                    .context_with_cause("Failed to restore permissions")
                             }
                             #[cfg(not(unix))]
                             Ok(())
@@ -2112,9 +2650,13 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                             {
                                 let uid: u32 = parts[0].parse().context("Invalid uid")?;
                                 let gid: u32 = parts[1].parse().context("Invalid gid")?;
-                                std::os::unix::fs::chown(&path, Some(uid), Some(gid)).map_err(|e| {
-                                    anyhow::anyhow!("Failed to restore ownership: {}", e)
-                                })
+                                state
+                                    .contained_abs(&path)
+                                    .and_then(|in_root| {
+                                        crate::in_root::Resolved::open(root, &in_root)
+                                    })
+                                    .and_then(|file| file.set_owner(uid, gid))
+                                    .context_with_cause("Failed to restore ownership")
                             }
                             #[cfg(not(unix))]
                             Ok(())
@@ -2142,18 +2684,59 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                 }
             };
 
-            // Collect failures
-            if let Err(e) = result {
-                failed_rollbacks.push((op.path.clone(), e.to_string()));
+            // Record each reversal as it happens, so the history never
+            // shows a reversed operation as live.
+            match result {
+                Ok(()) => {
+                    unsaved = state.mark_undone(op.id, txn_id).is_err();
+                    reversed += 1;
+                }
+                Err(e) => failed_rollbacks.push((op.path.clone(), e.to_string())),
             }
+        } else {
+            failed_rollbacks.push((
+                op.path.clone(),
+                format!("{} cannot be reversed", op.op_type),
+            ));
+        }
+
+        // Stop at the first failure. Older operations may depend on the one
+        // that could not be reversed (a file renamed, then written to), so
+        // reversing them out of order could put the wrong content in the
+        // wrong place.
+        //
+        // Stop as well when a reversal could not be saved. Going on would
+        // put the saved state further behind the disk with each operation;
+        // stopping keeps it at most one operation behind.
+        if !failed_rollbacks.is_empty() || unsaved {
+            break;
         }
     }
 
-    // Clear the transaction
-    state.active_transaction = None;
+    if unsaved {
+        eprintln!(
+            "{} {} of {} operations were reversed, but the saved state could not be \
+             written, so the last reversal is not recorded in it.",
+            "Rollback stopped:".bright_red(),
+            reversed,
+            ops.len()
+        );
+        eprintln!(
+            "The transaction is still open. Fix the cause and run rollback again before \
+             closing the shell: the next write that succeeds saves the whole state."
+        );
+        anyhow::bail!(
+            "Transaction rollback stopped: the saved state could not be written \
+             after {} of {} operations were reversed",
+            reversed,
+            ops.len()
+        )
+    }
 
     // Report results
     if failed_rollbacks.is_empty() {
+        // Everything is reversed: close the transaction as rolled back.
+        close_rolled_back(state)?;
         println!(
             "{} {} operations",
             "Transaction rolled back:".bright_green(),
@@ -2161,24 +2744,47 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
         );
         Ok(())
     } else {
-        let succeeded = ops.len() - failed_rollbacks.len();
         eprintln!(
-            "{} {} succeeded, {} failed",
+            "{} {} reversed, {} failed, {} not attempted",
             "Partial rollback:".bright_yellow(),
-            succeeded,
-            failed_rollbacks.len()
+            reversed,
+            failed_rollbacks.len(),
+            ops.len() - reversed - failed_rollbacks.len()
         );
 
         for (path, err) in &failed_rollbacks {
             eprintln!("  {} {}: {}", "Failed:".bright_red(), path, err);
         }
+        eprintln!(
+            "The transaction is still open. Run rollback again once the cause is fixed, \
+             or commit to keep the remaining operations."
+        );
 
         anyhow::bail!(
-            "Transaction rollback incomplete: {}/{} operations failed",
-            failed_rollbacks.len(),
+            "Transaction rollback incomplete: {} of {} operations reversed",
+            reversed,
             ops.len()
         )
     }
+}
+
+/// Close the open transaction as rolled back, and report it if that could
+/// not be saved.
+fn close_rolled_back(state: &mut ShellState) -> Result<()> {
+    state.abort_transaction();
+    if state.is_saved() {
+        return Ok(());
+    }
+    eprintln!(
+        "{} every operation was reversed and the transaction is closed, but the \
+         saved state could not be written.",
+        "Rollback not saved:".bright_red()
+    );
+    eprintln!(
+        "The next write that succeeds saves the whole state. If the shell is closed \
+         before that, the transaction will be shown as open when it starts again."
+    );
+    anyhow::bail!("Transaction rolled back, but the saved state could not be written")
 }
 
 /// Display the operation dependency graph (DAG).
@@ -2682,7 +3288,7 @@ pub fn hardware_erase(state: &mut ShellState, device: &str, method: Option<&str>
         None, // Not part of a transaction
     );
     let op_id = op.id;
-    state.record_operation(op);
+    state.record_operation(op)?;
 
     println!(
         "{} {} {} (method: {}, type: {:?})",
@@ -2972,6 +3578,13 @@ pub fn restore(state: &mut ShellState, name: &str) -> Result<()> {
     }
 
     let ops_to_undo = current_idx - target_idx;
+    // `undo` refuses too, but after the list below has been printed.
+    let held: Vec<Operation> = state
+        .last_n_undoable(ops_to_undo)
+        .into_iter()
+        .cloned()
+        .collect();
+    refuse_held_operations(state, &held, "restore", "nothing was undone")?;
     println!(
         "Restoring to '{}' (state_{}) — undoing {} operations:",
         name.bright_cyan().bold(),
