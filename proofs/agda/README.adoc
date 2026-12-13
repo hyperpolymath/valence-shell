@@ -22,6 +22,10 @@ theorems (owner ruling 2026-11-09, per `standards` PROOF-POLICY §1). The Lean 4
 | `SymlinkOperations.agda`      | Symlink creation + traversal.
 | `RMOOperations.agda`          | Remove-Match-Obliterate (GDPR-relevant).
 | `PreconditionWitnesses.agda` | One inhabitant per operation precondition (non-vacuity).
+| `JournalFraming.agda`        | Journal record framing and decoder: whatever is accepted is byte for byte a run of well-formed records, and the rejected bytes are classified as clean, torn or damaged. For a record whose length the length field can hold (`Frameable`; the writer refuses any other), a record cut short is rejected (`step-torn`) and never classified as damaged (`classify-cut`). It is torn if at least one of its bytes was kept (`classify-torn`); if none was, nothing is left, and that is clean. A changed record is caught only as far as its header check and its checksum can tell.
+| `JournalReplay.agda`         | Journal events and replay: events other than a snapshot or a trim of the oldest entries never remove or reorder history (`run-ids`); rollback leaves no operation of the rolled-back transaction live.
+| `JournalModel.agda`          | File and crash model. Under the model's assumption about storage (synced bytes survive, and the unsynced bytes survive only as a prefix), recovery after a crash is the synced events plus a prefix of the unsynced ones. The assumption, and what it leaves out, is stated at the top of the module.
+| `JournalWitnesses.agda`      | One instance of the journal model's parameters, and worked cases closed by `refl`.
 | `All.agda`                   | Imports every module; the file CI checks.
 |===
 
@@ -48,7 +52,7 @@ cd proofs/agda
 agda --safe --without-K --cubical-compatible All.agda
 ```
 
-This is the estate invocation (PROOF-POLICY §2.1). It checks all ten modules
+This is the estate invocation (PROOF-POLICY §2.1). It checks all fourteen modules
 under Agda 2.7.0.1 + agda-stdlib v2.2; CI runs the same command
 (`.github/workflows/agda.yml`). See `VERIFICATION.adoc` for the receipt.
 

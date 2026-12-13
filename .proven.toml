@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MPL-2.0
+# Manifest for the proven umbrella gate (schema proven/manifest/v1).
+# Adopted 2026-12-13 against metadatastician/standards
+# 3-practice/testing-and-benchmarking/TESTING-TAXONOMY.adoc (18 categories).
+# Sweep 1 (unit, smoke, build, p2p) maps to existing Rust suites; nothing here
+# claims a category that has no running evidence. See
+# docs/PROVEN-TAXONOMY-CENSUS.adoc for the per-category census, gaps and N/A
+# justifications.
+schema = "proven/manifest/v1"
+
+[categories.unit.rust]
+command = "cargo test --manifest-path impl/rust-cli/Cargo.toml --lib"
+
+[categories.smoke.rust]
+command = "cargo test --manifest-path impl/rust-cli/Cargo.toml --test e2e_script_execution"
+
+[categories.build.rust]
+command = "cargo build --manifest-path impl/rust-cli/Cargo.toml --release"
+
+[categories.p2p.rust]
+command = "cargo test --manifest-path impl/rust-cli/Cargo.toml --test correspondence_tests"
+
+[languages.ignore.zig]
+reason = "Zig implementation tests run in the repo's own CI; umbrella zig runner does not yet cover this layout"
+[languages.ignore.elixir]
+reason = "Elixir NIF tests run in the repo's own CI; no umbrella elixir project declared yet"
+[languages.ignore.idris2]
+reason = "Idris2 ABI proofs checked by idris-verification.yml; umbrella 0.1 provisions no Idris2"
+[languages.ignore.agda]
+reason = "Agda proofs checked by agda.yml; umbrella provisions no Agda"
+[languages.ignore.lean]
+reason = "Lean4 proofs checked by lean-verification.yml and rust-cli.yml lean4 job; umbrella provisions no Lean"
+
+[taxonomy]
+unit = "enforced"
+p2p = "enforced"
+build = "enforced"
+smoke = "enforced"
+proof-regression = "enforced"
+e2e = { planned = "2027-01-31" }
+reflexive = { planned = "2027-01-31" }
+regression = "enforced"
+drift = { planned = "2027-02-28" }
+contract = { planned = "2027-02-28" }
+lifecycle = { planned = "2027-02-28" }
+property = "enforced"
+mutation = { planned = "2027-03-31" }
+fuzz = "enforced"
+compatibility = { planned = "2027-03-31" }
+type-safe = { planned = "2027-03-31" }
+execution-runtime = "enforced"
+chaos = { planned = "2027-03-31" }

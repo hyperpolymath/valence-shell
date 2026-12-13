@@ -904,6 +904,35 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+/// Read the inside of a `${...}` reference, the opening `${` already read,
+/// and consume its closing `}`. Returns the text and whether a closing `}`
+/// was found.
+///
+/// A `${` inside (`${O:-${I}}`) opens a level that its own `}` closes, so the
+/// reference ends at the `}` that matches its own `${`. As in bash, only `${`
+/// nests: a bare `{` is ordinary text, so `${O:-a{b}c}` is the default `a{b`
+/// followed by `c}`. Every expander reads a reference through this one
+/// function, so they agree on where it ends.
+fn read_braced_parameter(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, bool) {
+    let mut text = String::new();
+    let mut depth = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '}' if depth == 0 => return (text, true),
+            '}' => depth -= 1,
+            '$' if chars.peek() == Some(&'{') => {
+                chars.next(); // the '{'
+                depth += 1;
+                text.push_str("${");
+                continue;
+            }
+            _ => {}
+        }
+        text.push(ch);
+    }
+    (text, false)
+}
+
 /// Parse a variable reference ($VAR or ${VAR}) from the character stream
 fn parse_variable(
     chars: &mut std::iter::Peekable<std::str::Chars>,
@@ -918,22 +947,9 @@ fn parse_variable(
     } else if chars.peek() == Some(&'{') {
         // Braced form: ${VAR}
         chars.next(); // consume '{'
-        let mut var_name = String::new();
-
-        loop {
-            match chars.peek() {
-                Some(&'}') => {
-                    chars.next(); // consume '}'
-                    break;
-                }
-                Some(&ch) => {
-                    var_name.push(ch);
-                    chars.next();
-                }
-                None => {
-                    return Err(anyhow!("Unclosed braced variable reference"));
-                }
-            }
+        let (var_name, closed) = read_braced_parameter(chars);
+        if !closed {
+            return Err(anyhow!("Unclosed braced variable reference"));
         }
 
         word.push_braced_variable(var_name, quote);
@@ -2097,17 +2113,7 @@ pub fn expand_with_command_sub(
             } else if chars.peek() == Some(&'{') {
                 // Braced form: ${VAR}
                 chars.next(); // consume '{'
-                let mut var_name = String::new();
-
-                // Read until '}'
-                while let Some(&c) = chars.peek() {
-                    if c == '}' {
-                        chars.next(); // consume '}'
-                        break;
-                    }
-                    chars.next();
-                    var_name.push(c);
-                }
+                let (var_name, _closed) = read_braced_parameter(&mut chars);
 
                 // Expand the variable
                 result.push_str(&state.expand_variable(&var_name));
@@ -2393,17 +2399,11 @@ fn apply_expansion(expansion: &ParameterExpansion, state: &crate::state::ShellSt
             // Semantic assignment requires threading mutable state (and error
             // propagation) through the expansion API; tracked by #189. Until
             // that seam is redesigned this returns the default value only.
-            if is_unset || (*check_null && is_null) {
+            match var_value {
+                Some(v) if !(*check_null && is_null) => v.to_string(),
                 // Note: In bash, this would also assign to VAR.
                 // Requires signature change: &mut ShellState
-                expand_variables(value, state)
-            } else {
-                // var_value is Some by construction here: the surrounding
-                // `if is_unset || ...` branch is the unset/null path; this
-                // else branch only fires when var_value is Some.
-                var_value
-                    .expect("var_value is Some when !is_unset (checked above)")
-                    .to_string()
+                _ => expand_variables(value, state),
             }
         }
 
@@ -2421,18 +2421,14 @@ fn apply_expansion(expansion: &ParameterExpansion, state: &crate::state::ShellSt
             check_null,
         } => {
             // ${VAR:?message} or ${VAR?message}
-            if is_unset || (*check_null && is_null) {
-                let error_msg = message.as_deref().unwrap_or("parameter null or not set");
-                eprintln!("vsh: {}: {}", expansion.var_name, error_msg);
-                // Return empty string (bash exits non-interactively, but we continue)
-                String::new()
-            } else {
-                // var_value is Some by construction here: the surrounding
-                // `if is_unset || ...` branch is the unset/null path; this
-                // else branch only fires when var_value is Some.
-                var_value
-                    .expect("var_value is Some when !is_unset (checked above)")
-                    .to_string()
+            match var_value {
+                Some(v) if !(*check_null && is_null) => v.to_string(),
+                _ => {
+                    let error_msg = message.as_deref().unwrap_or("parameter null or not set");
+                    eprintln!("vsh: {}: {}", expansion.var_name, error_msg);
+                    // Return empty string (bash exits non-interactively, but we continue)
+                    String::new()
+                }
             }
         }
 
@@ -2476,22 +2472,34 @@ fn apply_substring(value: &str, offset: i32, length: Option<usize>) -> String {
 /// Expands an unquoted leading `~` in a word:
 ///
 /// - `~` or `~/path`  → `$HOME` / `$HOME/path`
-/// - `~+` or `~+/...` → `$PWD` / `$PWD/...`
-/// - `~-` or `~-/...` → `$OLDPWD` / `$OLDPWD/...`
+/// - `~+` or `~+/...` → the working directory
+/// - `~-` or `~-/...` → the directory the shell was in before the last `cd`
+///
+/// The working directory and the one before it are the shell's own. The
+/// process's `PWD` and `OLDPWD` are what the shell was started with, and `cd`
+/// does not change them, so reading them gave stale answers: after
+/// `cd sub`, `cd ~-` went wherever the shell's parent had last been. Before
+/// the first `cd` there is no previous directory of the shell's own, and
+/// `~-` falls back to the `OLDPWD` it was started with.
 ///
 /// `~user` is not yet supported (requires getpwnam). An escaped `\~`
 /// (produced by `quoted_word_to_string` for quoted `~`) stays literal.
-pub(crate) fn expand_tilde(input: &str) -> String {
+///
+/// Returns the text the tilde stands for, and the rest of the word. The
+/// first is a directory name and is used as it is; only the second is read
+/// for variables. When the word starts with no tilde that expands, the
+/// first is empty and the second is the whole word.
+pub(crate) fn expand_tilde<'a>(
+    input: &'a str,
+    state: &crate::state::ShellState,
+) -> (String, &'a str) {
     // An escaped tilde `\~` means the tilde was inside quotes — leave it.
     if let Some(stripped) = input.strip_prefix("\\~") {
-        let mut s = String::with_capacity(input.len());
-        s.push('~');
-        s.push_str(stripped);
-        return s;
+        return ("~".to_string(), stripped);
     }
 
     if !input.starts_with('~') {
-        return input.to_string();
+        return (String::new(), input);
     }
 
     // After the `~`, the "prefix" extends until the first `/` or end-of-string.
@@ -2503,17 +2511,21 @@ pub(crate) fn expand_tilde(input: &str) -> String {
 
     let replacement = match prefix {
         "" => std::env::var("HOME").ok(),
-        "+" => std::env::var("PWD").ok(),
-        "-" => std::env::var("OLDPWD").ok(),
+        "+" => Some(state.cwd().to_string_lossy().into_owned()),
+        "-" => state
+            .previous_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .or_else(|| std::env::var("OLDPWD").ok()),
         _ => {
             // ~user — not implemented yet; leave the tilde literal.
-            return input.to_string();
+            return (String::new(), input);
         }
     };
 
     match replacement {
-        Some(home) => format!("{}{}", home, suffix),
-        None => input.to_string(),
+        Some(directory) => (directory, suffix),
+        None => (String::new(), input),
     }
 }
 
@@ -2522,9 +2534,13 @@ pub fn expand_variables(input: &str, state: &crate::state::ShellState) -> String
     // and only at the start of a word (the word has already been split by
     // the tokeniser). An escaped `\~` (produced by quoted_word_to_string
     // for `'~'` or `"~"`) is left literal.
-    let input = expand_tilde(input);
+    //
+    // The directory a tilde stands for is taken as it is. Only the rest of
+    // the word is read for `$`: a working directory named `cash$NAME`
+    // must not become `cashvalue`.
+    let (directory, input) = expand_tilde(input, state);
 
-    let mut result = String::new();
+    let mut result = directory;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -2539,23 +2555,7 @@ pub fn expand_variables(input: &str, state: &crate::state::ShellState) -> String
             if chars.peek() == Some(&'{') {
                 // Braced form: ${VAR} or ${VAR:-default}, etc.
                 chars.next(); // consume '{'
-                let mut var_expr = String::new();
-
-                // Read until '}', handling nested braces
-                let mut brace_depth = 1;
-                while let Some(&c) = chars.peek() {
-                    if c == '}' {
-                        brace_depth -= 1;
-                        if brace_depth == 0 {
-                            chars.next(); // consume '}'
-                            break;
-                        }
-                    } else if c == '{' {
-                        brace_depth += 1;
-                    }
-                    chars.next();
-                    var_expr.push(c);
-                }
+                let (var_expr, _closed) = read_braced_parameter(&mut chars);
 
                 // Parse the parameter expansion
                 match parse_parameter_expansion(&var_expr) {
@@ -3041,9 +3041,9 @@ fn parse_if_command(input: &str) -> Result<Command> {
                 // earlier ("elif", "after_then") arm set pending_condition
                 // to Some. The match is exhaustive over (keyword, state)
                 // shapes, so this take() is provably Some by construction.
-                let elif_cond = pending_condition
-                    .take()
-                    .expect("pending_condition: Some by state-machine invariant in after_elif");
+                let elif_cond = pending_condition.take().ok_or_else(|| {
+                    anyhow::anyhow!("parse error: `then` after `elif` with no pending condition")
+                })?;
                 let body_str = content.trim().trim_end_matches(';').trim();
                 let elif_body = if !body_str.is_empty() {
                     parse_command_block(body_str)?
@@ -4368,7 +4368,9 @@ mod tests {
     fn test_variable_expansion_simple() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test simple variable expansion
         state.set_variable("NAME", "Alice");
@@ -4387,7 +4389,9 @@ mod tests {
     fn test_variable_expansion_braced() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         state.set_variable("VAR", "test");
 
@@ -4406,7 +4410,9 @@ mod tests {
     fn test_variable_expansion_special() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test $?
         state.last_exit_code = 42;
@@ -4422,7 +4428,9 @@ mod tests {
     fn test_variable_expansion_multiple() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         state.set_variable("FIRST", "Hello");
         state.set_variable("SECOND", "World");
@@ -4514,7 +4522,9 @@ mod tests {
     fn test_single_quotes_no_expansion() {
         use crate::state::ShellState;
 
-        let _state = ShellState::new("/tmp/vsh_test").unwrap();
+        let _state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test that tokenize correctly preserves $ in single quotes
         let tokens = tokenize("echo '$NAME'").unwrap();
@@ -4531,7 +4541,9 @@ mod tests {
     fn test_double_quotes_with_expansion() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // An external command: its argument is a typed word, expanded by
@@ -4561,7 +4573,9 @@ mod tests {
     fn test_backslash_escaping_outside_quotes() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // Test that \$ prevents expansion
@@ -4573,7 +4587,9 @@ mod tests {
     fn test_backslash_in_double_quotes() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_variable("NAME", "Alice");
 
         // Test that \$ in double quotes prevents expansion
@@ -4628,7 +4644,9 @@ mod tests {
     fn test_positional_param_expansion() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_positional_params(vec!["arg1".to_string(), "arg2".to_string()]);
 
         // Test $1 expansion
@@ -4645,7 +4663,9 @@ mod tests {
     fn test_special_var_dollar_zero() {
         use crate::state::ShellState;
 
-        let state = ShellState::new("/tmp/vsh_test").unwrap();
+        let state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
 
         // Test $0 expansion
         assert_eq!(state.expand_variable("0"), "vsh");
@@ -4655,7 +4675,9 @@ mod tests {
     fn test_positional_param_in_command() {
         use crate::state::ShellState;
 
-        let mut state = ShellState::new("/tmp/vsh_test").unwrap();
+        let mut state =
+            ShellState::with_storage("/tmp/vsh_test", Box::new(crate::journal::SimStorage::new()))
+                .unwrap();
         state.set_positional_params(vec!["myfile".to_string()]);
 
         // Test using $1 in a command
@@ -5270,7 +5292,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_literal() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         let content = "Line 1\nLine 2\nLine 3";
 
         let processed = process_heredoc_content(content, false, false, &mut state).unwrap();
@@ -5280,7 +5306,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_with_expansion() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         state.set_variable("name", "World");
 
         let content = "Hello $name\nResult: $((5 + 3))";
@@ -5291,7 +5321,11 @@ mod heredoc_tests {
 
     #[test]
     fn test_process_heredoc_strip_tabs() {
-        let mut state = crate::state::ShellState::new("/tmp").unwrap();
+        let mut state = crate::state::ShellState::with_storage(
+            "/tmp",
+            Box::new(crate::journal::SimStorage::new()),
+        )
+        .unwrap();
         let content = "\tLine 1\n\t\tLine 2\n\t\t\tLine 3";
 
         let processed = process_heredoc_content(content, true, false, &mut state).unwrap();

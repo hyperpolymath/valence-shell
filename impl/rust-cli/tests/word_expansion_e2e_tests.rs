@@ -241,3 +241,20 @@ fn a_later_pipeline_stage_gets_the_matches() {
     let out = stdout(dir.path(), "printf '' | wc -c *.txt");
     assert_eq!(rows(&out), ["0 a.txt", "0 b.txt", "0 total"]);
 }
+
+/// A `${...}` inside the word of another ends where its own `}` is, as in
+/// bash: `${O:-${I}}` gave `ok}`, because the outer reference stopped at the
+/// first `}`. Only `${` opens a level; a bare `{` does not, so
+/// `${O:-a{b}c}` is the default `a{b` followed by `c}` (bash prints `a{bc}`).
+#[test]
+fn a_parameter_inside_the_default_of_another_ends_at_its_own_brace() {
+    let dir = fixture();
+    assert_eq!(stdout(dir.path(), "O=; I=ok; echo ${O:-${I}}"), "ok\n");
+    assert_eq!(stdout(dir.path(), "O=; I=ok; echo \"${O:-${I}}\""), "ok\n");
+    assert_eq!(stdout(dir.path(), "O=; I=ok; echo ${O:-${#I}}"), "2\n");
+    assert_eq!(
+        stdout(dir.path(), "A=; B=; C=deep; echo ${A:-${B:-${C}}}"),
+        "deep\n"
+    );
+    assert_eq!(stdout(dir.path(), "O=; echo ${O:-a{b}c}"), "a{bc}\n");
+}

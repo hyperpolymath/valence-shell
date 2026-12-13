@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+= Proven taxonomy census: valence-shell
+:toc:
+
+Assessed 2026-12-13 against `metadatastician/standards`
+`3-practice/testing-and-benchmarking/TESTING-TAXONOMY.adoc` v1.0.0 (18 categories,
+14 aspects, 7 benchmark classes), `hyperpolymath/proven-tests-and-benches` and
+`hyperpolymath/proven-cicd-and-workflows`. Evidence is what exists on `main`
+today; `planned` means no honest gate yet, not a passing placeholder.
+
+== Categories
+
+[cols="1,2,3",options="header"]
+|===
+|# |Category |State and evidence / gap
+|1|Unit|Enforced. ~310 inline Rust tests; `Test Rust CLI` job.
+|2|P2P|Enforced in part. Correspondence suites; gap: Rust CLI <-> Zig backend <-> Elixir NIF pipeline has no seam test (TEST-NEEDS).
+|3|E2E|Partial. `e2e_script_execution` (25 tests); gap: interactive REPL session test, POSIX compliance harness.
+|4|Build|Enforced. Release build in `rust-cli.yml`; gap: platform x toolchain matrix breadth.
+|5|Execution/runtime|Enforced in part. Shell is an interpreter/REPL; script execution suites cover runtime; interactive runtime untested.
+|6|Reflexive|Missing. No `--self-test` / doctor mode (TEST-NEEDS).
+|7|Lifecycle|Partial. Job reaper, rollback, journal crash, session-state suites; gap: concurrent job-control lifecycle.
+|8|Smoke|Enforced. Binary `--version` + scripted `mkdir` in CI; e2e suite as umbrella smoke.
+|9|Property|Enforced. proptest + Lean4 correspondence property suites.
+|10|Mutation|Missing. No cargo-mutants (or equivalent) anywhere; target >80% per taxonomy.
+|11|Fuzz|Enforced in part. `impl/rust-cli/fuzz` + ClusterFuzzLite workflows; corpus/coverage receipts not in proven umbrella.
+|12|Contract|Partial. Mustfile/contractiles exist; no runtime contract-verification gate declared.
+|13|Regression|Enforced. Named regression suites (`regressions_parsed_path`, review follow-ups).
+|14|Chaos|Missing. Journal-crash tests are resilience-adjacent; no fault-injection (kill/corrupt/drop) harness.
+|15|Compatibility|Missing. Persistent history/journal formats have no version-matrix / old-format read tests; old redirection records already known to fail undo (PR #231 notes).
+|16|Proof regression|Enforced. Lean4, Agda, Idris2, Echidna validation workflows; gap: some Lean libraries excluded from build (open work, declared in workflow).
+|17|Type-safe|Missing. No `compile_fail`/trybuild negative witnesses; Idris2 proofs exist but no pinned-error failing blocks declared.
+|18|Coupling/drift|Partial. Correspondence tests cover Rust<->Lean drift; mirror-enum/schema drift (CR-1/CR-9) not declared.
+|===
+
+== Aspects (14)
+
+Strong: security (security/containment suites, CodeQL, secret scanner, scorecard),
+safety (proofs, containment), functionality, performance (23+ benches),
+maintainability. Partial: dependability, interoperability (POSIX gaps),
+usability, versability (no compat matrix), observability (audit log, no doctor),
+reproducibility (pinned actions in places, no deterministic-build receipt),
+portability (Linux-first; matrix breadth unproven). Weak/missing: accessibility
+(CLI/ADJUST checks not declared), privacy (no data-minimisation test evidence).
+
+== Benchmarks
+
+Latency/throughput/startup/memory-adjacent benches exist (3 files, 23+ benches:
+startup, parsing, pipelines, undo/redo, checkpoint). Missing per taxonomy:
+versioned baselines (mean of last 10 main runs), Six-Sigma CI classification,
+build-time and FFI-overhead classes, energy (N/A: no platform measurement
+harness; justified until a bench runner can measure it honestly).
+
+== Proven CI/CD adoption
+
+Adopted in this PR: `.proven.toml` manifest + this census.
+Not yet adopted (workflow-file permission / maintainer step): proven umbrella
+caller (`templates/proven-caller.yml`, pin proven-cicd SHA), proven-lock gate
+(no `actions.lock` in `.github/workflows` yet — lock must be generated first),
+proven-coverage-collect (shadow collector; Hypatia judges). Existing workflows
+already cover CodeQL, scorecard, secret scanning, dogfood, Hypatia scan.

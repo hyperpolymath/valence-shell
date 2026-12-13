@@ -55,8 +55,10 @@ Works through the built shell (passing battery cases, or checked by hand interac
 
 In the source and unit-tested, but NOT working through the built shell (battery cases fail):
 
-- Expansion of the operands of built-in file commands (`mkdir q*` makes a directory named
-  `q*`); a glob in a `for` list gives one item holding every match (`for f in q*`)
+- Wildcard and brace expansion of the operands of built-in file commands (`mkdir q*` makes
+  a directory named `q*`); variables and `~` are expanded there, but an expanded `~` is an
+  absolute path and is resolved inside the session root (`touch ~/x` acts on
+  `<root>$HOME/x`); a glob in a `for` list gives one item holding every match (`for f in q*`)
 - A `*`, `?`, `[`, `{` or `~` that comes from a variable's value reaches programs with a
   backslash added (`x='*'; echo "$x"` prints `\*`); written quoted in the command, it arrives
   as written
@@ -239,7 +241,7 @@ valence-shell/
   proofs/
     lean4/              # Lean recheck leg + executable model oracle (101 theorems)
     coq/                # CIC proofs + extraction (131 theorems, 0 admits — re-verified 2026-07-16, Coq 8.18.0)
-    agda/               # Theory source of truth (owner ruling 2026-11-09); 10 modules, 0 postulates, --safe --without-K --cubical-compatible
+    agda/               # Theory source of truth (owner ruling 2026-11-09); 14 modules (10 filesystem, 4 journal model), 0 postulates, --safe --without-K --cubical-compatible
     z3/                 # SMT checks (ASSUMED; 2 files definitional, 3 axiomatic)
     idris2/             # ABI carrier (0 holes, 0 partials, 2 primitive-eq axioms)
   docs/                 # Design docs, roadmaps, PROOF_HOLES_AUDIT.adoc

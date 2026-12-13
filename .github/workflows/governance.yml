@@ -35,4 +35,4 @@ jobs:
     # matches the sibling repos' pin (e.g. ochrance-framework). Bump
     # deliberately, never float: an unpinned reusable workflow is an
     # unpinned trust boundary. mirror.yml / scorecard.yml already pin.
-    uses: metadatastician/standards/.github/workflows/governance-reusable.yml@ba640e9a57f22608710ffecdca282074eac55a0b
+    uses: metadatastician/standards/.github/workflows/governance-reusable.yml@6de5b37f73181d7519e98c66b1b5cd16ded15a60

@@ -87,7 +87,9 @@ fn obliterate_writes_rmo_audit_residue() {
         .execute(&mut state)
         .expect("execute");
 
-    let audit = temp.path().join(".vsh-audit.log");
+    let audit = vsh::session_state::SessionState::directory_for(temp.path())
+        .unwrap()
+        .join(".vsh-audit.log");
     assert!(
         audit.exists(),
         "RMO audit residue must be written to the sandbox"
