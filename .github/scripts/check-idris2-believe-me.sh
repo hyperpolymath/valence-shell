@@ -11,7 +11,10 @@
 # silently inject unsound assumptions.
 #
 # The allow-list is the single file `Filesystem.Axioms`. Any other
-# file using `believe_me` is a policy violation.
+# file using `believe_me` is a policy violation, and so is a
+# `believe_me` in that file without a registry entry, or a registry
+# entry without its axiom. The registry may be empty (it is since
+# 2026-12-24); the guard must pass then, not fail silently.
 
 set -euo pipefail
 
@@ -32,14 +35,24 @@ if [[ ! -f "$REGISTRY" ]]; then
   exit 2
 fi
 
-# Find every believe_me occurrence in proofs/idris2/**/*.idr, excluding
-# comments. We grep with -nH so the output includes file:line markers
-# usable by reviewers + CI logs.
+if [[ ! -f "$ALLOWED_FILE" ]]; then
+  echo "ERROR: $ALLOWED_FILE missing; it is the only allowed home for axioms." >&2
+  exit 2
+fi
+
+# Every believe_me occurrence in proofs/idris2/**/*.idr, as file:line:text,
+# excluding comment and documentation lines. grep exits 1 when it selects
+# nothing, which is the expected state once no axiom remains, so each stage
+# tolerates an empty result instead of aborting the script under pipefail.
+code_uses=$(
+  { grep -rn --include='*.idr' '\bbelieve_me\b' "$PROOFS_DIR" || true; } \
+    | { grep -v '^[^:]*:[0-9]*:[[:space:]]*--' || true; } \
+    | { grep -v '^[^:]*:[0-9]*:[[:space:]]*|||' || true; }
+)
+
 violations=$(
-  grep -rn --include='*.idr' '\bbelieve_me\b' "$PROOFS_DIR" \
-    | grep -v '^[^:]*:[0-9]*:[[:space:]]*--' \
-    | grep -v '^[^:]*:[0-9]*:[[:space:]]*|||' \
-    | { grep -v "^${ALLOWED_FILE}:" || true; }
+  printf '%s\n' "$code_uses" \
+    | { grep -v -e "^${ALLOWED_FILE}:" -e '^$' || true; }
 )
 
 if [[ -n "$violations" ]]; then
@@ -55,24 +68,35 @@ if [[ -n "$violations" ]]; then
   exit 1
 fi
 
-# Sanity check: every believe_me in the allowed file should correspond
-# to a registry entry. Count code uses (skip lines that are pure
-# comments / docstrings).
+# Every believe_me in the allowed file must have a registry entry, and
+# every registry entry must name an axiom declared there.
 allowed_count=$(
-  grep '\bbelieve_me\b' "$ALLOWED_FILE" \
-    | grep -v '^[[:space:]]*--' \
-    | grep -v '^[[:space:]]*|||' \
-    | wc -l
+  printf '%s\n' "$code_uses" | { grep -c "^${ALLOWED_FILE}:" || true; }
 )
 registry_count=$(grep -c '^  - name:' "$REGISTRY" || true)
+
+stale=""
+while IFS= read -r axiom; do
+  [[ -z "$axiom" ]] && continue
+  if ! grep -q "^${axiom}[[:space:]]*:" "$ALLOWED_FILE"; then
+    stale+="${axiom}"$'\n'
+  fi
+done < <(sed -n 's/^  - name:[[:space:]]*//p' "$REGISTRY")
+
+if [[ -n "$stale" ]]; then
+  echo "❌ Registered axiom(s) not declared in $ALLOWED_FILE:"
+  printf '%s' "$stale" | sed 's/^/  - /'
+  echo "Remove the entry from $REGISTRY, or restore the axiom."
+  exit 1
+fi
+
+if [[ "$allowed_count" -ne "$registry_count" ]]; then
+  echo "❌ believe_me count in $ALLOWED_FILE ($allowed_count) does not match"
+  echo "   the registered axiom count in $REGISTRY ($registry_count)."
+  echo "   Every axiom needs a registry entry, and every entry an axiom."
+  exit 1
+fi
 
 echo "✓ believe_me policy check passed."
 echo "  - $allowed_count occurrence(s) in $ALLOWED_FILE"
 echo "  - $registry_count axiom(s) declared in $REGISTRY"
-
-if [[ "$allowed_count" -ne "$registry_count" ]]; then
-  echo
-  echo "⚠ WARNING: believe_me count ($allowed_count) does not match"
-  echo "   registered axiom count ($registry_count). Double-check that"
-  echo "   every Axioms.idr believe_me has a matching registry entry."
-fi

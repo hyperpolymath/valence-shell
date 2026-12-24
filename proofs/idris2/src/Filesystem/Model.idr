@@ -12,18 +12,21 @@
 -- `decEq`. So no theorem rests on how one particular type, such as the
 -- primitive `String`, implements equality. The concrete name type is
 -- chosen where the model meets the shell.
+--
+-- File content is a list of bytes, `Fin 256`, compared by pattern matching
+-- rather than as the primitive `Bits8`. No theorem in this layer uses an
+-- axiom; `Filesystem.Axioms` is where one would have to be registered.
 
 module Filesystem.Model
 
 import Data.Bool
+import public Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
 import public Decidable.Decidable
 import public Decidable.Equality
-
-import Filesystem.Axioms
 
 %default total
 
@@ -93,10 +96,17 @@ isRoot _ = False
 -- Filesystem State
 --------------------------------------------------------------------------------
 
+||| A byte: one of the values 0 to 255, as Rust's `u8`. `Fin 256` compares
+||| its values by pattern matching, so no theorem about bytes needs an
+||| axiom (the primitive `Bits8` would need one).
+public export
+Byte : Type
+Byte = Fin 256
+
 ||| File content represented as list of bytes
 public export
 FileContent : Type
-FileContent = List Bits8
+FileContent = List Byte
 
 ||| A filesystem entry - either directory or file
 public export
@@ -106,12 +116,21 @@ data FSEntry : Type where
   ||| File entry with content
   File : FileContent -> FSEntry
 
-||| Boolean equality on filesystem entries
+||| Entry equality is decidable: entries are compared by their structure.
+public export
+DecEq FSEntry where
+  decEq Dir Dir = Yes Refl
+  decEq Dir (File _) = No (\case Refl impossible)
+  decEq (File _) Dir = No (\case Refl impossible)
+  decEq (File c1) (File c2) with (decEq c1 c2)
+    decEq (File c1) (File c1) | Yes Refl = Yes Refl
+    decEq (File c1) (File c2) | No contra = No (\Refl => contra Refl)
+
+||| Boolean equality on filesystem entries. Like path equality it is
+||| `isYes . decEq`, so `fsEntryEqRefl` and `fsEntryEqSound` reflect it.
 public export
 Eq FSEntry where
-  Dir          == Dir          = True
-  (File c1)    == (File c2)    = c1 == c2
-  _            == _            = False
+  e1 == e2 = isYes (decEq e1 e2)
 
 ||| Filesystem state mapping paths to entries
 public export
@@ -220,10 +239,11 @@ updateEntry p entry fs =
 --------------------------------------------------------------------------------
 -- Equality, reflected
 --
--- Until 2026-12 path names were `String`s compared with primitive `==`,
--- and `pathEqRefl` rested on the registered axiom `axStringEqRefl`. Names
--- are now compared only through `decEq`, so reflexivity and soundness of
--- boolean path equality are theorems for every name type.
+-- Until 2026-12 path names were `String`s and file bytes were `Bits8`, both
+-- compared with primitive `==`, and the lemmas below rested on the
+-- registered axioms `axStringEqRefl` and `axBits8EqRefl`. Every boolean
+-- equality in the model is now `isYes . decEq`, so reflexivity and
+-- soundness are theorems, for every name type, with no axiom.
 --------------------------------------------------------------------------------
 
 ||| `decEq` says yes to equal arguments, for any type with decidable equality.
@@ -251,13 +271,22 @@ export
 pathEqSound : DecEq name => (p, q : Path name) -> (p == q) = True -> p = q
 pathEqSound p q prf = decEqYesSound p q prf
 
-||| `FSEntry` equality is reflexive — `Dir == Dir = True` by definition,
-||| `File c == File c = c == c = True` via `fileContentEqRefl` (which rests
-||| on the registered axiom `axBits8EqRefl`).
+||| Equality of file contents is reflexive. Formerly `(xs == xs) = True` on
+||| `List Bits8`, which rested on `axBits8EqRefl`. Base's `Eq` on `Fin` is
+||| opaque outside its own module, so the statement is now about `decEq`.
+export
+fileContentEqRefl : (c : FileContent) -> isYes (decEq c c) = True
+fileContentEqRefl c = decEqSelfYes c
+
+||| `FSEntry` equality is reflexive.
 export
 fsEntryEqRefl : (e : FSEntry) -> (e == e) = True
-fsEntryEqRefl Dir = Refl
-fsEntryEqRefl (File c) = fileContentEqRefl c
+fsEntryEqRefl e = decEqSelfYes e
+
+||| `FSEntry` equality is sound: `e1 == e2` is true only when `e1 = e2`.
+export
+fsEntryEqSound : (e1, e2 : FSEntry) -> (e1 == e2) = True -> e1 = e2
+fsEntryEqSound e1 e2 prf = decEqYesSound e1 e2 prf
 
 ||| Tuple `(Path name, FSEntry)` equality reflexivity — combines `pathEqRefl`
 ||| and `fsEntryEqRefl` through the derived `Eq` instance.
