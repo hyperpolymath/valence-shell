@@ -137,7 +137,7 @@ Grade 2 or Grade 1 obligation.
 - 21,331 lines of Rust across 32 source files (`find impl/rust-cli/src -name '*.rs' | wc -l`; `wc -l` aggregate, measured 2026-06-01)
 - ~478 theorem candidates across the 6 proof systems then in use + Idris2 ABI layer (per issue #42 deep-audit inventory, 2026-06-01); Isabelle and Mizar were archived unchecked 2026-11-09, so that census overstates current checked evidence
 - Proof-hole count (Coq/Agda escape hatches only; *not* a measure of open proof work, which is listed in `docs/audits/2026-11-09-proof-ground-truth.adoc`, e.g. the Lean oracle/spec emptiness mismatch and the four Lean libraries that do not build): **0 real gaps**: 1 justified classical dependency (Coq `is_empty_dir_dec` — a `Theorem` proved with `Classical.classic` and `ClassicalEpsilon`, not a custom `Axiom`; corrected 2026-11-09), 0 Agda postulates (the structural `funext` was removed 2026-11-09: filesystem equality is now pointwise and the tree checks under `--safe --without-K --cubical-compatible`). The former real gap (Coq `obliterate_overwrites_all_blocks`) is CLOSED — re-verified 2026-07-16 via `Print Assumptions` (*Closed under the global context*) under Coq 8.18.0 — see `docs/PROOF_HOLES_AUDIT.adoc`
-- Idris2 ABI layer: **0 proof holes** (all closed 2026-07-01, issue #151 root — builds under `--total`), 0 `partial` markers, 2 registered primitive-eq axioms (`axStringEqRefl`, `axBits8EqRefl`; gated by `.github/scripts/check-idris2-believe-me.sh`)
+- Idris2 ABI layer: **0 proof holes** (all closed 2026-07-01, issue #151 root — builds under `--total`), 0 `partial` markers, **0 axioms**: the two primitive-eq axioms (`axStringEqRefl`, `axBits8EqRefl`) were retired 2026-12-24 (route plan OD-68, OD-69: the model is parametric in its name type, and names and file contents are byte lists, `Fin 256`); `.github/scripts/check-idris2-believe-me.sh` rejects any unregistered `believe_me`. `Filesystem.StateGuard` proves the state-directory deny rule on the path model (one half; OD-70)
 - 7 fuzz targets in `impl/rust-cli/fuzz/fuzz_targets/` (parser, arith, job-spec, signal-parse, path-ops, glob-expansion, state-machine)
 
 ## Critical Issues
@@ -243,7 +243,7 @@ valence-shell/
     coq/                # CIC proofs + extraction (131 theorems, 0 admits — re-verified 2026-07-16, Coq 8.18.0)
     agda/               # Theory source of truth (owner ruling 2026-11-09); 14 modules (10 filesystem, 4 journal model), 0 postulates, --safe --without-K --cubical-compatible
     z3/                 # SMT checks (ASSUMED; 2 files definitional, 3 axiomatic)
-    idris2/             # ABI carrier (0 holes, 0 partials, 2 primitive-eq axioms)
+    idris2/             # ABI carrier (0 holes, 0 partials, 0 axioms since 2026-12-24)
   docs/                 # Design docs, roadmaps, PROOF_HOLES_AUDIT.adoc
     audits/             # Deep-audit log (per estate standards)
   .machine_readable/    # INTENT/MUST/TRUST/ADJUST contractiles + a2ml agent state

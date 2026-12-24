@@ -50,8 +50,10 @@ ____
 `+proofs/idris2/README.md+`): 0 holes as of 2026-07-01.* All 17
 `+?holes+` were discharged with total, `+--total+`-checked terms and
 *zero new axioms*; the two primitive-eq axioms in `+Filesystem.Axioms+`
-are the only remaining assumptions (gated by
-`+.github/scripts/check-idris2-believe-me.sh+`). Non-theorem signatures
+were then the only remaining assumptions, and both were retired on
+2026-12-24 (route plan OD-68, OD-69). The registry is empty and
+`+.github/scripts/check-idris2-believe-me.sh+` rejects any unregistered
+`+believe_me+`. Non-theorem signatures
 were redesigned to true statements rather than closed with
 `+believe_me+`.
 ____

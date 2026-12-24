@@ -169,10 +169,10 @@ reproduce. Absence of a tool is an open obligation, not a passing leg
 | Sampled, precondition-respecting sequences only; a divergence would be a real bug but agreement is not a proof
 
 | Undo then redo, and redo then undo, are identities on the undo/redo stack model (single step and `n`-fold)
-| proven-with-postulates
-| Idris2 0.8.0, `idris2 --build valence-shell.ipkg` (`--total`), re-run 2026-11-17, plus the `believe_me` gate; CI `idris-verification.yml`
+| proven (2026-12-24)
+| Idris2 0.8.0, `idris2 --build valence-shell.ipkg` (`--total`), re-run 2026-12-24 (local), plus the `believe_me` gate with an empty registry; CI `idris-verification.yml`
 | `proofs/idris2/src/Filesystem/Composition.idr`: `undoRedoIdentity`, `undoRedoComposition`, and (2026-11-17) `redoUndoIdentity`, `undoRedoUndoIdentity`, `redoUndoComposition`
-| `redoUndoIdentity` and `redoUndoComposition` use no axiom; they are conditional on a per-step reversibility premise. `undoRedoIdentity` and its corollary `undoRedoUndoIdentity` discharge that premise through lemmas resting on the registered `axStringEqRefl`. The model has five operations (mkdir, rmdir, touch, rm, write) on a flat path map: no cp, mv, links, modes, ownership, variables or redirections. It says nothing about the Rust `redo`
+| No axiom since 2026-12-24 (route plan OD-68, OD-69): the theorems hold for every name type with decidable equality, and `Filesystem.Names` instantiates `undoRedoIdentity` at byte names. `redoUndoIdentity` and `redoUndoComposition` are conditional on a per-step reversibility premise, which `undoRedoIdentity` and its corollary `undoRedoUndoIdentity` discharge. The model has five operations (mkdir, rmdir, touch, rm, write) on a flat path map: no cp, mv, links, modes, ownership, variables or redirections. It says nothing about the Rust `redo`
 
 | The Rust redo laws (redo inverts undo; undo is repeatable) hold for the tested operation scenarios and random sequences; undo is exact for 18 of the 22 scenarios
 | tested-only
@@ -180,11 +180,29 @@ reproduce. Absence of a tool is an open obligation, not a passing leg
 | `impl/rust-cli/tests/redo_roundtrip_tests.rs`, `impl/rust-cli/tests/redo_write_failure_tests.rs` (a redo whose write fails part-way, forced with `RLIMIT_FSIZE`), `impl/rust-cli/tests/correspondence_tests.rs`
 | Sandbox comparison: bytes, mode and owner of every file and directory, the target (not the owner or mode) of every link, and one shell variable; entries named `.vsh*` (the shell's own state) are left out. Four scenarios assert only the redo laws: in three, undo itself loses data (mode on `rm`/`rmdir`, exported flag on `unset`); the fourth is `export`, which is not a history operation. Random sequences exclude symbolic links, and never combine `chmod` with `rm`/`rmdir` in one sequence, for the same reasons; the `chown` scenario runs only as root. Not a proof and not a refinement of the Idris2 model
 
+| The deny rule leaves the state directory unchanged, in the path model: an operation whose target is not at or under the state directory, the undo or redo of one, and every run of such steps from a fresh shell keep every entry at or under it
+| proven (2026-12-24)
+| Idris2 0.8.0, `idris2 --build valence-shell.ipkg` (`--total`); planted controls rejected (route plan, section "Idris2 names, bytes and the deny rule")
+| `proofs/idris2/src/Filesystem/StateGuard.idr`: `opKeepsState`, `sequenceKeepsState`, `reachesKeepsState`, `freshShellKeepsState`, `ruleNeeded`; checks at byte names in `Names.idr`
+| About the model only, for every name type. Uses only the half of the rule that forbids a target at or under the state directory, because each model operation changes one path. Says nothing about the Rust check in `impl/rust-cli/src/session_state.rs`
+
+| The rule's other half: no operation on a subtree reaches the state directory through one of its ancestors
+| open
+| -
+| Route plan OD-70
+| The model has no recursive removal and no rename of a subtree, so this half has nothing yet to restrict
+
+| The deny rule over object identities: a permitted write leaves the state directory's object unchanged, and an alias does not evade the rule
+| proven (identity model, 2026-12-08)
+| Idris2 0.8.0, `--total`
+| `proofs/idris2/src/Filesystem/StateProtection.idr`: `protectedPreserved`, `aliasDenied`, with `ancestorDenied` and `descendantDenied`
+| An object is a (device, inode) pair, and a write replaces one object's value; directories and paths are not modelled. Directory-handle refinement, kernel locking, namespace races and the Rust check are not proved (route plan, C3 evidence). This row and the path-model row do not imply each other
+
 | Idris2 ABI layout, encodings and round-trips match the C header
 | tested-only
 | `--total`, plus `scripts/check-abi-layout.sh`
 | `proofs/idris2/src/Filesystem/`, `.machine_readable/IDRIS2_AXIOMS.a2ml`
-| Two registered `believe_me` axioms (`axStringEqRefl`, `axBits8EqRefl`); the C/FFI layer beyond layout is unchecked
+| No registered axiom since 2026-12-24 (route plan OD-69); the C/FFI layer beyond layout is unchecked
 
 | Audit log detects mutation/truncation of its own chain
 | tested-only

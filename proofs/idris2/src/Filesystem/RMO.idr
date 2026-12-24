@@ -38,11 +38,11 @@ data SecureDeleteResult : Type where
 
 ||| Proof that data was obliterated (cannot be recovered)
 public export
-data ObliterationProof : Path -> Type where
+data ObliterationProof : Path name -> Type where
   ||| Proof of complete data destruction
   ||| The path no longer exists and its content is irrecoverable
   MkObliterationProof :
-    (path : Path) ->
+    (path : Path name) ->
     (level : SecureDeleteLevel) ->
     (timestamp : Integer) ->  -- When obliteration occurred
     (method : String) ->      -- Method used (overwrite, crypto-shred, etc.)
@@ -57,7 +57,7 @@ data ObliterationProof : Path -> Type where
 ||| wrapper does not introduce partiality — IO computations can be total.
 export
 secureDelete :
-  (p : Path) ->
+  (p : Path name) ->
   (level : SecureDeleteLevel) ->
   IO (Either String (ObliterationProof p))
 secureDelete p Clear = do
@@ -97,8 +97,9 @@ secureDelete p Destroy = do
 ||| `recovery = id`. See issue #60 for the design rationale.
 export
 secureDeleteNotInjective :
-  (p : Path) ->
-  (fs1, fs2 : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs1, fs2 : Filesystem name) ->
   (prf1 : ObliterationProof p) ->
   (prf2 : ObliterationProof p) ->
   -- Pre-deletion states agree on entries at paths other than p
@@ -128,9 +129,10 @@ secureDeleteNotInjective p fs1 fs2 _ _ agreeOff =
 ||| #60/#61 theorem-shape-redesign precedent.
 export
 overwriteIrreversible :
-  (p : Path) ->
+  DecEq name =>
+  (p : Path name) ->
   (randomData : FileContent) ->
-  (fs1, fs2 : Filesystem) ->
+  (fs1, fs2 : Filesystem name) ->
   -- The two states differ ONLY at p (the content about to be destroyed)
   filter (keepIfNotP p) (entries fs1)
     = filter (keepIfNotP p) (entries fs2) ->
@@ -148,10 +150,10 @@ overwriteIrreversible p randomData fs1 fs2 agreeOffP =
 ||| Guarantees that personal data is permanently destroyed and cannot be
 ||| recovered, satisfying GDPR Article 17.
 export
-record GDPRDeletionProof where
+record GDPRDeletionProof (name : Type) where
   constructor MkGDPRProof
   ||| Path that was deleted
-  path : Path
+  path : Path name
   ||| Obliteration proof
   obliterated : ObliterationProof path
   ||| Timestamp of deletion request
@@ -167,10 +169,11 @@ record GDPRDeletionProof where
 ||| (secureDelete is now total). IO does not introduce partiality.
 export
 gdprDelete :
-  (p : Path) ->
+  (render : name -> String) ->
+  (p : Path name) ->
   (requestTime : Integer) ->
-  IO (Either String GDPRDeletionProof)
-gdprDelete p reqTime = do
+  IO (Either String (GDPRDeletionProof name))
+gdprDelete render p reqTime = do
   -- Perform secure deletion at Purge level
   result <- secureDelete p Purge
 
@@ -181,7 +184,7 @@ gdprDelete p reqTime = do
       let compTime = reqTime + 1  -- In practice: get actual time
 
       -- Create audit log
-      let audit = "GDPR deletion: " ++ pathToString p ++
+      let audit = "GDPR deletion: " ++ pathToString render p ++
                   " at " ++ show compTime
 
       pure $ Right $ MkGDPRProof p oblitProof reqTime compTime audit
@@ -194,7 +197,7 @@ gdprDelete p reqTime = do
 ||| require strengthening MkGDPRProof — tracked as a follow-up.
 export
 gdprDeletionCompliant :
-  (rec : GDPRDeletionProof) ->
+  (rec : GDPRDeletionProof name) ->
   ObliterationProof rec.path
 gdprDeletionCompliant rec = rec.obliterated
 
@@ -218,7 +221,7 @@ data HardwareEraseProof : Type where
 ||| Model of a hardware secure-erase: the whole device is wiped to the
 ||| empty filesystem, regardless of what it previously held.
 public export
-hardwareErase : Filesystem -> Filesystem
+hardwareErase : Filesystem name -> Filesystem name
 hardwareErase _ = empty
 
 ||| Hardware erase is absolutely irreversible.
@@ -236,7 +239,7 @@ hardwareErase _ = empty
 ||| function exists, e.g. `const empty`). See PROOF-NEEDS.md Priority-1.
 export
 hardwareEraseIrreversible :
-  (fs1, fs2 : Filesystem) -> hardwareErase fs1 = hardwareErase fs2
+  (fs1, fs2 : Filesystem name) -> hardwareErase fs1 = hardwareErase fs2
 hardwareEraseIrreversible fs1 fs2 = Refl
 
 --------------------------------------------------------------------------------
@@ -245,10 +248,10 @@ hardwareEraseIrreversible fs1 fs2 = Refl
 
 ||| Audit log entry for obliteration operation
 public export
-record AuditEntry where
+record AuditEntry (name : Type) where
   constructor MkAuditEntry
   ||| What was deleted
-  path : Path
+  path : Path name
   ||| Who requested deletion
   requestor : String
   ||| When it was deleted
@@ -264,7 +267,7 @@ record AuditEntry where
 ||| modification, no deletion. Encoded as a function so callers cannot
 ||| produce a new log except via this primitive.
 public export
-appendAuditEntry : List AuditEntry -> AuditEntry -> List AuditEntry
+appendAuditEntry : List (AuditEntry name) -> AuditEntry name -> List (AuditEntry name)
 appendAuditEntry log entry = log ++ [entry]
 
 ||| Append-only invariant: every constructor application produces
@@ -279,8 +282,8 @@ appendAuditEntry log entry = log ++ [entry]
 ||| them with `believe_me`).
 export
 appendOnlyAuditLog :
-  (log : List AuditEntry) ->
-  (entry : AuditEntry) ->
+  (log : List (AuditEntry name)) ->
+  (entry : AuditEntry name) ->
   appendAuditEntry log entry = log ++ [entry]
 appendOnlyAuditLog log entry = Refl
 
@@ -333,9 +336,9 @@ elemAppRightSelf (_ :: ys) x = There (elemAppRightSelf ys x)
 |||    to `p` in the goal.
 export
 auditTrailCompleteness :
-  (log : List AuditEntry) ->
-  (entry : AuditEntry) ->
-  (p : Path) ->
+  (log : List (AuditEntry name)) ->
+  (entry : AuditEntry name) ->
+  (p : Path name) ->
   (insertedPath : AuditEntry.path entry = p) ->
   Elem p (map AuditEntry.path (appendAuditEntry log entry))
 auditTrailCompleteness log entry p insertedPath =

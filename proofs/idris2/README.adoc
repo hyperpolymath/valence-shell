@@ -37,12 +37,37 @@ Proven |0
 |0
 
 |`+Filesystem.RMO+` |Irreversible operations (GDPR) |✅ Proven |0
+
+|`+Filesystem.StateProtection+` |Deny rule for the state directory, over
+object identities (device, inode) |✅ Proven |0
+
+|`+Filesystem.StateGuard+` |Deny rule for the state directory, over the
+path model: its frame theorem for operations, undo and redo |✅ Proven
+(one half of the rule; see below) |0
+
+|`+Filesystem.Names+` |The shell's names as byte lists; checks by
+evaluation |✅ Checked |0
+
+|`+Filesystem.Axioms+` |The only allowed home for a `+believe_me+` axiom
+|Empty |0
 |===
 
-*Total*: 4 modules, *0 proof holes*, 0 `+partial+` annotations, 2
-registered primitive-eq axioms (`+axStringEqRefl+`, `+axBits8EqRefl+` in
-`+Filesystem.Axioms+`). The whole package builds under `+--total+`, so
-every theorem is a total, machine-checked proof.
+*Total*: 8 modules, *0 proof holes*, 0 `+partial+` annotations, *0
+axioms*. The whole package builds under `+--total+`, so every theorem is
+a total, machine-checked proof, about the model.
+
+*Names and bytes (2026-12-24).* The model is parametric in its name type:
+`+Path name+`, `+Filesystem name+`, `+Operation name+` and
+`+UndoState name+` work for any `+name+` with decidable equality, and
+names are compared only through `+decEq+` (route plan OD-68).
+`+Filesystem.Names+` fixes the shell's names as byte lists,
+`+Name = List Byte+` with `+Byte = Fin 256+`, and file contents are byte
+lists too (OD-69). Until then, path names were `+String+`s and bytes were
+`+Bits8+`, and two registered axioms, `+axStringEqRefl+` and
+`+axBits8EqRefl+`, stood in for reflexivity of their primitive equality.
+Both are deleted, and `+.machine_readable/IDRIS2_AXIOMS.a2ml+` lists none.
+Paths are written leaf first (`+Cons leaf parent+`), and
+`+pathToString render+` renders them root first.
 
 ==== Proof Holes — ALL CLOSED (2026-07-01)
 
@@ -157,10 +182,11 @@ just build-idris2    # cd proofs/idris2 && idris2 --build valence-shell.ipkg
 just verify-idris2   # build + count distinct ?holes for regression tracking
 ----
 
-===== Oracle status (2026-07-01)
+===== Oracle status (2026-07-01; updated 2026-12-24)
 
 `+build-idris2+` *builds green* and `+verify-idris2+` reports *0
-distinct `+?holes+`*. All four modules type-check under `+--total+`. The
+distinct `+?holes+`*. All eight modules type-check under `+--total+`
+(four on 2026-07-01). The
 `+idris-verification.yml+` gate already flips to `+exit 1+` on build
 failure; with zero holes and a clean build the layer is a hard gate, not
 honest debt.
@@ -261,8 +287,9 @@ checker - Coq: Tactics, more automation, mature ecosystem
 [source,idris]
 ----
 mkdirRmdirReversible :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   {auto mkdirPrf : MkdirPrecondition p fs} ->
   {auto rmdirPrf : RmdirPrecondition p (mkdir p fs)} ->
   rmdir p (mkdir p fs) = fs
@@ -278,10 +305,11 @@ lemma `+removeAddAbsent+`.
 [source,idris]
 ----
 sequenceReversible :
-  (ops : List Operation) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (ops : List (Operation name)) ->
+  (fs : Filesystem name) ->
   TraceReversible ops fs ->
-  applySequence (reverse (map inverse ops)) (applySequence ops fs) = fs
+  applySequence (reverse (map Composition.inverse ops)) (applySequence ops fs) = fs
 ----
 
 *Status*: ✅ Proven by induction on the `+TraceReversible+` witness
@@ -295,8 +323,9 @@ inductive tail via `+reverseCons+` and `+sequenceSplit+`.
 [source,idris]
 ----
 secureDeleteNotInjective :
-  (p : Path) ->
-  (fs1, fs2 : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs1, fs2 : Filesystem name) ->
   (prf1 : ObliterationProof p) ->
   (prf2 : ObliterationProof p) ->
   filter (keepIfNotP p) (entries fs1)
@@ -312,6 +341,35 @@ The previous signature `+recovery fs = fs -> Void+` was a non-theorem
 (refuted by `+recovery = id+`); the redesigned signature captures the
 correct information-theoretic content of irreversibility —
 non-injectivity of the deletion map, hence no left-inverse exists.
+
+==== 4. The deny rule keeps the state directory (2026-12-24)
+
+[source,idris]
+----
+reachesKeepsState :
+  DecEq name => {s : Path name} -> {st, st' : UndoState name} ->
+  StacksGuarded s st -> Reaches s st st' ->
+  KeepsState s (current st) (current st')
+----
+
+*Status*: ✅ Proven in `+Filesystem.StateGuard+`, for every name type
+(route plan OD-70). `+KeepsState s before after+` says every entry at or
+under `+s+` is the same after as before. `+Reaches s st st'+` is a run of
+executes of operations whose target is not at or under `+s+`, and of undos
+and redos; `+StacksGuarded+` says both stacks hold only such operations,
+as a fresh shell's empty stacks do (`+freshShellKeepsState+`).
+`+opKeepsState+` and `+sequenceKeepsState+` are the single-operation and
+sequence forms. *Not vacuous*: `+ruleNeeded+` proves the claim false without
+the rule, and `+Filesystem.Names+` evaluates `+decGuarded+` at byte names,
+passing `+/notes+` and refusing `+/state+`, `+/state/journal+` and the root.
+
+*Limits*: only the half of the rule that forbids a target at or under the
+state directory is used, because each operation of the model changes one
+path. The half that forbids a target above it guards against operations on
+a subtree, which the model lacks; it is open. `+Filesystem.StateProtection+`
+states the rule over object identities, the way the shell checks it in
+`+impl/rust-cli/src/session_state.rs+`; neither model result implies the
+other, and neither is proved of the Rust code.
 
 '''''
 
@@ -433,6 +491,7 @@ proofs
 
 '''''
 
-*Status*: All proofs complete — 0 holes, builds under `+--total+`, 2
-registered primitive-eq axioms (`+Filesystem.Axioms+`). *Next*: extract
-to executable, integrate with shell
+*Status*: All proofs complete — 0 holes, builds under `+--total+`, no
+axioms (the two primitive-eq axioms were retired 2026-12-24). *Next*:
+the deny rule's subtree half, which needs subtree operations in the
+model; then extract to executable, integrate with shell

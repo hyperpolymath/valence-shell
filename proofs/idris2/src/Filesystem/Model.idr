@@ -5,18 +5,28 @@
 -- This module defines the abstract filesystem model used throughout
 -- the valence-shell verification. All operations are total and proven
 -- to terminate.
+--
+-- The model is parametric in the type of the names that make up a path.
+-- Every definition and theorem here holds for any name type with
+-- decidable equality (`DecEq`), and names are compared only through
+-- `decEq`. So no theorem rests on how one particular type, such as the
+-- primitive `String`, implements equality. The concrete name type is
+-- chosen where the model meets the shell.
+--
+-- File content is a list of bytes, `Fin 256`, compared by pattern matching
+-- rather than as the primitive `Bits8`. No theorem in this layer uses an
+-- axiom; `Filesystem.Axioms` is where one would have to be registered.
 
 module Filesystem.Model
 
 import Data.Bool
+import public Data.Fin
 import Data.List
 import Data.List.Elem
 import Data.List.Quantifiers
 import Data.Maybe
-import Data.String
-import Decidable.Equality
-
-import Filesystem.Axioms
+import public Decidable.Decidable
+import public Decidable.Equality
 
 %default total
 
@@ -24,27 +34,34 @@ import Filesystem.Axioms
 -- Path Representation
 --------------------------------------------------------------------------------
 
-||| A filesystem path represented as a list of components
-||| Root is the empty list, /foo/bar is ["foo", "bar"]
+||| A filesystem path over names of type `name`, stored leaf first: `Root`
+||| is `/`, and `Cons c p` is the entry named `c` in the directory `p`. So
+||| `/foo/bar` is `Cons "bar" (Cons "foo" Root)`, and its `parent` is `/foo`.
 public export
-data Path : Type where
+data Path : (name : Type) -> Type where
   ||| Root path /
-  Root : Path
-  ||| Path component
-  Cons : String -> Path -> Path
+  Root : Path name
+  ||| The entry with the given name, in the given directory
+  Cons : name -> Path name -> Path name
 
 %name Path p, q, r
 
-||| Convert path to string for display
+||| Render a path root first, for display: `/`, `/foo`, `/foo/bar`.
+||| `render` shows one name.
 export
-pathToString : Path -> String
-pathToString Root = "/"
-pathToString (Cons comp rest) =
-  "/" ++ comp ++ pathToString rest
+pathToString : (render : name -> String) -> Path name -> String
+pathToString render Root = "/"
+pathToString render (Cons c Root) = "/" ++ render c
+pathToString render (Cons c p) = pathToString render p ++ "/" ++ render c
 
-||| Path equality is decidable
-export
-DecEq Path where
+||| The rendering order, checked when this module is compiled.
+pathToStringRootFirst :
+  pathToString Prelude.id (Cons "bar" (Cons "foo" Root)) = "/foo/bar"
+pathToStringRootFirst = Refl
+
+||| Path equality is decidable whenever name equality is.
+public export
+DecEq name => DecEq (Path name) where
   decEq Root Root = Yes Refl
   decEq Root (Cons _ _) = No (\case Refl impossible)
   decEq (Cons _ _) Root = No (\case Refl impossible)
@@ -56,22 +73,22 @@ DecEq Path where
     decEq (Cons x xs) (Cons y ys) | No contra =
       No (\Refl => contra Refl)
 
-||| Boolean equality on paths (required by Data.List.lookup / elem)
+||| Boolean equality on paths, required by `Data.List.lookup` and `/=`. It
+||| is `isYes . decEq`, so `pathEqRefl` and `pathEqSound` below reflect it
+||| exactly, for every name type.
 public export
-Eq Path where
-  Root         == Root         = True
-  (Cons x xs)  == (Cons y ys)  = x == y && xs == ys
-  _            == _            = False
+DecEq name => Eq (Path name) where
+  p == q = isYes (decEq p q)
 
 ||| Parent of a path
 export
-parent : Path -> Maybe Path
+parent : Path name -> Maybe (Path name)
 parent Root = Nothing
 parent (Cons _ p) = Just p
 
 ||| Check if path is root
 export
-isRoot : Path -> Bool
+isRoot : Path name -> Bool
 isRoot Root = True
 isRoot _ = False
 
@@ -79,10 +96,17 @@ isRoot _ = False
 -- Filesystem State
 --------------------------------------------------------------------------------
 
+||| A byte: one of the values 0 to 255, as Rust's `u8`. `Fin 256` compares
+||| its values by pattern matching, so no theorem about bytes needs an
+||| axiom (the primitive `Bits8` would need one).
+public export
+Byte : Type
+Byte = Fin 256
+
 ||| File content represented as list of bytes
 public export
 FileContent : Type
-FileContent = List Bits8
+FileContent = List Byte
 
 ||| A filesystem entry - either directory or file
 public export
@@ -92,25 +116,34 @@ data FSEntry : Type where
   ||| File entry with content
   File : FileContent -> FSEntry
 
-||| Boolean equality on filesystem entries
+||| Entry equality is decidable: entries are compared by their structure.
+public export
+DecEq FSEntry where
+  decEq Dir Dir = Yes Refl
+  decEq Dir (File _) = No (\case Refl impossible)
+  decEq (File _) Dir = No (\case Refl impossible)
+  decEq (File c1) (File c2) with (decEq c1 c2)
+    decEq (File c1) (File c1) | Yes Refl = Yes Refl
+    decEq (File c1) (File c2) | No contra = No (\Refl => contra Refl)
+
+||| Boolean equality on filesystem entries. Like path equality it is
+||| `isYes . decEq`, so `fsEntryEqRefl` and `fsEntryEqSound` reflect it.
 public export
 Eq FSEntry where
-  Dir          == Dir          = True
-  (File c1)    == (File c2)    = c1 == c2
-  _            == _            = False
+  e1 == e2 = isYes (decEq e1 e2)
 
 ||| Filesystem state mapping paths to entries
 public export
-record Filesystem where
+record Filesystem (name : Type) where
   constructor MkFS
   ||| Mapping from paths to entries
-  entries : List (Path, FSEntry)
+  entries : List (Path name, FSEntry)
 
 %name Filesystem fs, fs1, fs2
 
 ||| Empty filesystem (only root directory)
 export
-empty : Filesystem
+empty : Filesystem name
 empty = MkFS []
 
 --------------------------------------------------------------------------------
@@ -119,39 +152,39 @@ empty = MkFS []
 
 ||| Check if a path exists in the filesystem
 export
-pathExists : Path -> Filesystem -> Bool
+pathExists : DecEq name => Path name -> Filesystem name -> Bool
 pathExists p (MkFS entries) =
   isJust $ lookup p entries
 
 ||| Get entry at path
 export
-getEntry : Path -> Filesystem -> Maybe FSEntry
+getEntry : DecEq name => Path name -> Filesystem name -> Maybe FSEntry
 getEntry p (MkFS entries) = lookup p entries
 
 ||| Check if path is a directory
 export
-isDirectory : Path -> Filesystem -> Bool
+isDirectory : DecEq name => Path name -> Filesystem name -> Bool
 isDirectory p fs = case getEntry p fs of
   Just Dir => True
   _ => False
 
 ||| Check if path is a file
 export
-isFile : Path -> Filesystem -> Bool
+isFile : DecEq name => Path name -> Filesystem name -> Bool
 isFile p fs = case getEntry p fs of
   Just (File _) => True
   _ => False
 
 ||| Get file content
 export
-getFileContent : Path -> Filesystem -> Maybe FileContent
+getFileContent : DecEq name => Path name -> Filesystem name -> Maybe FileContent
 getFileContent p fs = case getEntry p fs of
   Just (File content) => Just content
   _ => Nothing
 
 ||| Check if directory is empty
 export
-isDirEmpty : Path -> Filesystem -> Bool
+isDirEmpty : DecEq name => Path name -> Filesystem name -> Bool
 isDirEmpty p (MkFS entries) =
   let children = filter (\(q, _) => parent q == Just p) entries
   in null children
@@ -162,7 +195,7 @@ isDirEmpty p (MkFS entries) =
 
 ||| Add an entry to filesystem
 public export
-addEntry : Path -> FSEntry -> Filesystem -> Filesystem
+addEntry : Path name -> FSEntry -> Filesystem name -> Filesystem name
 addEntry p entry (MkFS entries) =
   MkFS ((p, entry) :: entries)
 
@@ -171,12 +204,12 @@ addEntry p entry (MkFS entries) =
 ||| the *same* predicate as the implementation — anonymous lambdas at
 ||| separate call sites don't unify in Idris2 0.8.0.
 public export
-keepIfNotP : Path -> (Path, FSEntry) -> Bool
+keepIfNotP : DecEq name => Path name -> (Path name, FSEntry) -> Bool
 keepIfNotP p (q, _) = p /= q
 
 ||| Remove an entry from filesystem
 public export
-removeEntry : Path -> Filesystem -> Filesystem
+removeEntry : DecEq name => Path name -> Filesystem name -> Filesystem name
 removeEntry p (MkFS entries) =
   MkFS (filter (keepIfNotP p) entries)
 
@@ -188,8 +221,9 @@ removeEntry p (MkFS entries) =
 ||| `obliterate_not_injective`).
 public export
 removeEntryDeterminedByFilter :
-  (p : Path) ->
-  (fs1, fs2 : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs1, fs2 : Filesystem name) ->
   filter (keepIfNotP p) (entries fs1)
     = filter (keepIfNotP p) (entries fs2) ->
   removeEntry p fs1 = removeEntry p fs2
@@ -198,39 +232,66 @@ removeEntryDeterminedByFilter p (MkFS e1) (MkFS e2) agreeOff =
 
 ||| Update entry at path
 public export
-updateEntry : Path -> FSEntry -> Filesystem -> Filesystem
+updateEntry : DecEq name => Path name -> FSEntry -> Filesystem name -> Filesystem name
 updateEntry p entry fs =
   addEntry p entry (removeEntry p fs)
 
 --------------------------------------------------------------------------------
--- Primitive-eq reflexivity (lifted from Filesystem.Axioms)
+-- Equality, reflected
 --
--- Kept after the 2026-06-03 Q5-option-3 migration: `Equiv` no longer
--- consumes these derived lemmas, but they remain available for future
--- proofs that genuinely need leaf-level `(==) = True` shape.
+-- Until 2026-12 path names were `String`s and file bytes were `Bits8`, both
+-- compared with primitive `==`, and the lemmas below rested on the
+-- registered axioms `axStringEqRefl` and `axBits8EqRefl`. Every boolean
+-- equality in the model is now `isYes . decEq`, so reflexivity and
+-- soundness are theorems, for every name type, with no axiom.
 --------------------------------------------------------------------------------
 
-||| `Path` equality is reflexive — proved by structural induction over
-||| `Path`, using `axStringEqRefl` at the leaf for each `String` component.
+||| `decEq` says yes to equal arguments, for any type with decidable equality.
 export
-pathEqRefl : (p : Path) -> (p == p) = True
-pathEqRefl Root = Refl
-pathEqRefl (Cons s rest) =
-  rewrite axStringEqRefl s in
-  rewrite pathEqRefl rest in
-  Refl
+decEqSelfYes : DecEq a => (x : a) -> isYes (decEq x x) = True
+decEqSelfYes x with (decEq x x)
+  decEqSelfYes x | Yes _ = Refl
+  decEqSelfYes x | No contra = void (contra Refl)
 
-||| `FSEntry` equality is reflexive — `Dir == Dir = True` by definition,
-||| `File c == File c = c == c = True` via `fileContentEqRefl`.
+||| A yes from `decEq` is an equality.
+export
+decEqYesSound : DecEq a => (x, y : a) -> isYes (decEq x y) = True -> x = y
+decEqYesSound x y prf with (decEq x y)
+  decEqYesSound x y prf | Yes eq = eq
+  decEqYesSound x y prf | No _ = absurd prf
+
+||| `Path` equality is reflexive, for every name type.
+export
+pathEqRefl : DecEq name => (p : Path name) -> (p == p) = True
+pathEqRefl p = decEqSelfYes p
+
+||| `Path` equality is sound: `p == q` is true only when `p = q`. This is the
+||| `==`-to-`=` lemma that the `String`-named model could not prove.
+export
+pathEqSound : DecEq name => (p, q : Path name) -> (p == q) = True -> p = q
+pathEqSound p q prf = decEqYesSound p q prf
+
+||| Equality of file contents is reflexive. Formerly `(xs == xs) = True` on
+||| `List Bits8`, which rested on `axBits8EqRefl`. Base's `Eq` on `Fin` is
+||| opaque outside its own module, so the statement is now about `decEq`.
+export
+fileContentEqRefl : (c : FileContent) -> isYes (decEq c c) = True
+fileContentEqRefl c = decEqSelfYes c
+
+||| `FSEntry` equality is reflexive.
 export
 fsEntryEqRefl : (e : FSEntry) -> (e == e) = True
-fsEntryEqRefl Dir = Refl
-fsEntryEqRefl (File c) = fileContentEqRefl c
+fsEntryEqRefl e = decEqSelfYes e
 
-||| Tuple `(Path, FSEntry)` equality reflexivity — combines `pathEqRefl`
+||| `FSEntry` equality is sound: `e1 == e2` is true only when `e1 = e2`.
+export
+fsEntryEqSound : (e1, e2 : FSEntry) -> (e1 == e2) = True -> e1 = e2
+fsEntryEqSound e1 e2 prf = decEqYesSound e1 e2 prf
+
+||| Tuple `(Path name, FSEntry)` equality reflexivity — combines `pathEqRefl`
 ||| and `fsEntryEqRefl` through the derived `Eq` instance.
 export
-entryEqRefl : (e : (Path, FSEntry)) -> (e == e) = True
+entryEqRefl : DecEq name => (e : (Path name, FSEntry)) -> (e == e) = True
 entryEqRefl (p, fe) =
   rewrite pathEqRefl p in
   rewrite fsEntryEqRefl fe in
@@ -248,15 +309,17 @@ entryEqRefl (p, fe) =
 --------------------------------------------------------------------------------
 
 ||| `keepIfNotP p` rejects the key `p` itself. Closes the leaf on
-||| `pathEqRefl` (which in turn rests on `axStringEqRefl`).
+||| `pathEqRefl`.
 export
-keepSelfFalse : (p : Path) -> (e : FSEntry) -> keepIfNotP p (p, e) = False
+keepSelfFalse : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                keepIfNotP p (p, e) = False
 keepSelfFalse p e = rewrite pathEqRefl p in Refl
 
 ||| `lookup` on a list whose head key is exactly `p` returns that head's
 ||| value — the first-match semantics collapse via `pathEqRefl`.
 export
-lookupConsSame : (p : Path) -> (v : FSEntry) -> (es : List (Path, FSEntry)) ->
+lookupConsSame : DecEq name => (p : Path name) -> (v : FSEntry) ->
+                 (es : List (Path name, FSEntry)) ->
                  lookup p ((p, v) :: es) = Just v
 lookupConsSame p v es = rewrite pathEqRefl p in Refl
 
@@ -264,7 +327,7 @@ lookupConsSame p v es = rewrite pathEqRefl p in Refl
 ||| induction on the entry list; the head case splits on `p == k` and the
 ||| matching branch is discharged by the `lookup … = Nothing` hypothesis.
 export
-removeAbsentId : (p : Path) -> (es : List (Path, FSEntry)) ->
+removeAbsentId : DecEq name => (p : Path name) -> (es : List (Path name, FSEntry)) ->
                  lookup p es = Nothing -> filter (keepIfNotP p) es = es
 removeAbsentId p [] prf = Refl
 removeAbsentId p ((k, v) :: rest) prf with (p == k) proof eqPK
@@ -277,7 +340,8 @@ removeAbsentId p ((k, v) :: rest) prf with (p == k) proof eqPK
 ||| filesystem exactly (not merely up to `Equiv`). This is what makes
 ||| mkdir/rmdir and touch/rm honest inverses on their preconditions.
 export
-removeAddAbsent : (p : Path) -> (e : FSEntry) -> (fs : Filesystem) ->
+removeAddAbsent : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                  (fs : Filesystem name) ->
                   lookup p (entries fs) = Nothing ->
                   removeEntry p (addEntry p e fs) = fs
 removeAddAbsent p e (MkFS es) prf =
@@ -285,25 +349,28 @@ removeAddAbsent p e (MkFS es) prf =
 
 ||| Querying the entry just added returns exactly that entry.
 export
-getEntryAfterAdd : (p : Path) -> (e : FSEntry) -> (fs : Filesystem) ->
+getEntryAfterAdd : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                   (fs : Filesystem name) ->
                    getEntry p (addEntry p e fs) = Just e
 getEntryAfterAdd p e (MkFS es) = lookupConsSame p e es
 
 ||| The path just added exists.
 export
-pathExistsAfterAdd : (p : Path) -> (e : FSEntry) -> (fs : Filesystem) ->
+pathExistsAfterAdd : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                     (fs : Filesystem name) ->
                      pathExists p (addEntry p e fs) = True
 pathExistsAfterAdd p e (MkFS es) = rewrite lookupConsSame p e es in Refl
 
 ||| Adding a `File` entry makes the path a file.
 export
-isFileAfterAddFile : (p : Path) -> (c : FileContent) -> (fs : Filesystem) ->
+isFileAfterAddFile : DecEq name => (p : Path name) -> (c : FileContent) ->
+                     (fs : Filesystem name) ->
                      isFile p (addEntry p (File c) fs) = True
 isFileAfterAddFile p c (MkFS es) = rewrite lookupConsSame p (File c) es in Refl
 
 ||| Adding a `Dir` entry makes the path a directory.
 export
-isDirAfterAddDir : (p : Path) -> (fs : Filesystem) ->
+isDirAfterAddDir : DecEq name => (p : Path name) -> (fs : Filesystem name) ->
                    isDirectory p (addEntry p Dir fs) = True
 isDirAfterAddDir p (MkFS es) = rewrite lookupConsSame p Dir es in Refl
 
@@ -311,7 +378,7 @@ isDirAfterAddDir p (MkFS es) = rewrite lookupConsSame p Dir es in Refl
 ||| `pathExists … = False` precondition to the propositional
 ||| `lookup … = Nothing` form the reversibility lemmas consume.
 export
-notExistsLookupNothing : (p : Path) -> (fs : Filesystem) ->
+notExistsLookupNothing : DecEq name => (p : Path name) -> (fs : Filesystem name) ->
                          pathExists p fs = False ->
                          lookup p (entries fs) = Nothing
 notExistsLookupNothing p (MkFS es) prf with (lookup p es)
@@ -326,7 +393,8 @@ notExistsLookupNothing p (MkFS es) prf with (lookup p es)
 ||| `p`, so distinct originals collapse — information loss).
 export
 updateEntryDeterminedByFilter :
-  (p : Path) -> (e : FSEntry) -> (fs1, fs2 : Filesystem) ->
+  DecEq name =>
+  (p : Path name) -> (e : FSEntry) -> (fs1, fs2 : Filesystem name) ->
   filter (keepIfNotP p) (entries fs1)
     = filter (keepIfNotP p) (entries fs2) ->
   updateEntry p e fs1 = updateEntry p e fs2
@@ -347,7 +415,8 @@ filterIdem f (x :: xs) with (f x) proof fx
 ||| immediately preceding update at the same `p`. The earlier value is
 ||| gone — this is the write-write coalescing law.
 export
-updateOverwrite : (p : Path) -> (e1, e2 : FSEntry) -> (fs : Filesystem) ->
+updateOverwrite : DecEq name => (p : Path name) -> (e1, e2 : FSEntry) ->
+                  (fs : Filesystem name) ->
                   updateEntry p e2 (updateEntry p e1 fs) = updateEntry p e2 fs
 updateOverwrite p e1 e2 (MkFS es) =
   cong (\t => MkFS ((p, e2) :: t))
@@ -358,7 +427,8 @@ updateOverwrite p e1 e2 (MkFS es) =
 ||| value `e` and the tail is `p`-free — exactly the shape left by a prior
 ||| write of `e` at `p`.
 export
-updateCanonicalId : (p : Path) -> (e : FSEntry) -> (fs : Filesystem) ->
+updateCanonicalId : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                    (fs : Filesystem name) ->
                     entries fs = (p, e) :: filter (keepIfNotP p) (entries fs) ->
                     updateEntry p e fs = fs
 updateCanonicalId p e (MkFS es) canonical = cong MkFS (sym canonical)
@@ -368,11 +438,66 @@ updateCanonicalId p e (MkFS es) canonical = cong MkFS (sym canonical)
 ||| removal (remove ∘ add ∘ remove) lands on the same state as the single
 ||| removal, with no residual dependence on the intervening add.
 export
-removeAddRemove : (p : Path) -> (e : FSEntry) -> (fs : Filesystem) ->
+removeAddRemove : DecEq name => (p : Path name) -> (e : FSEntry) ->
+                  (fs : Filesystem name) ->
                   removeEntry p (addEntry p e (removeEntry p fs))
                     = removeEntry p fs
 removeAddRemove p e (MkFS es) =
   cong MkFS (rewrite keepSelfFalse p e in filterIdem (keepIfNotP p) es)
+
+--------------------------------------------------------------------------------
+-- Frame lemmas: what a change at one path leaves alone
+--
+-- Each operation of the model changes the entry at one path. These lemmas
+-- say that every other path sees the entry it saw before. They close on
+-- `pathEqSound`, so they hold for every name type.
+--------------------------------------------------------------------------------
+
+||| The empty filesystem has no entry at any path.
+export
+getEntryEmpty : DecEq name => (p : Path name) -> getEntry p Model.empty = Nothing
+getEntryEmpty p = Refl
+
+||| Adding an entry at `t` leaves the entry at every other path as it was.
+export
+getEntryAddOther : DecEq name => (t, q : Path name) -> (e : FSEntry) ->
+                   (fs : Filesystem name) -> Not (t = q) ->
+                   getEntry q (addEntry t e fs) = getEntry q fs
+getEntryAddOther t q e (MkFS es) ne with (q == t) proof qt
+  getEntryAddOther t q e (MkFS es) ne | True = void (ne (sym (pathEqSound q t qt)))
+  getEntryAddOther t q e (MkFS es) ne | False = Refl
+
+||| Filtering out the key `t` leaves the lookup of every other key as it was.
+export
+lookupRemoveOther : DecEq name => (t, q : Path name) ->
+                    (es : List (Path name, FSEntry)) -> Not (t = q) ->
+                    lookup q (filter (keepIfNotP t) es) = lookup q es
+lookupRemoveOther t q [] ne = Refl
+lookupRemoveOther t q ((k, v) :: rest) ne with (t == k) proof tk
+  lookupRemoveOther t q ((k, v) :: rest) ne | True with (q == k) proof qk
+    lookupRemoveOther t q ((k, v) :: rest) ne | True | True =
+      void (ne (trans (pathEqSound t k tk) (sym (pathEqSound q k qk))))
+    lookupRemoveOther t q ((k, v) :: rest) ne | True | False =
+      lookupRemoveOther t q rest ne
+  lookupRemoveOther t q ((k, v) :: rest) ne | False with (q == k) proof qk
+    lookupRemoveOther t q ((k, v) :: rest) ne | False | True = Refl
+    lookupRemoveOther t q ((k, v) :: rest) ne | False | False =
+      lookupRemoveOther t q rest ne
+
+||| Removing the entry at `t` leaves the entry at every other path as it was.
+export
+getEntryRemoveOther : DecEq name => (t, q : Path name) -> (fs : Filesystem name) ->
+                      Not (t = q) -> getEntry q (removeEntry t fs) = getEntry q fs
+getEntryRemoveOther t q (MkFS es) ne = lookupRemoveOther t q es ne
+
+||| Updating the entry at `t` leaves the entry at every other path as it was.
+export
+getEntryUpdateOther : DecEq name => (t, q : Path name) -> (e : FSEntry) ->
+                      (fs : Filesystem name) -> Not (t = q) ->
+                      getEntry q (updateEntry t e fs) = getEntry q fs
+getEntryUpdateOther t q e fs ne =
+  trans (getEntryAddOther t q e (removeEntry t fs) ne)
+        (getEntryRemoveOther t q fs ne)
 
 --------------------------------------------------------------------------------
 -- Filesystem Equivalence (Q5 option 3: propositional `All` / `Elem`)
@@ -393,9 +518,9 @@ removeAddRemove p e (MkFS es) =
 ||| of the other and vice versa (set-of-entries equality ignoring
 ||| order). Stored as two `All`-witnesses — one per direction.
 public export
-data Equiv : Filesystem -> Filesystem -> Type where
+data Equiv : Filesystem name -> Filesystem name -> Type where
   MkEquiv :
-    {0 fs1, fs2 : Filesystem} ->
+    {0 fs1, fs2 : Filesystem name} ->
     All (\e => Elem e (entries fs2)) (entries fs1) ->
     All (\e => Elem e (entries fs1)) (entries fs2) ->
     Equiv fs1 fs2
@@ -408,7 +533,7 @@ data Equiv : Filesystem -> Filesystem -> Type where
 ||| `All`-list to `Elem e (y :: xs)` by `There`.
 private
 allThere :
-  {0 ys : List (Path, FSEntry)} -> {0 y : (Path, FSEntry)} ->
+  {0 ys : List (Path name, FSEntry)} -> {0 y : (Path name, FSEntry)} ->
   All (\e => Elem e ys) xs ->
   All (\e => Elem e (y :: ys)) xs
 allThere []        = []
@@ -418,7 +543,7 @@ allThere (p :: ps) = There p :: allThere ps
 ||| list: every entry is at `Here`, and the recursive hypothesis weakens
 ||| via `allThere`. No primitive-eq axioms, no `believe_me`.
 export
-equivRefl : (fs : Filesystem) -> Equiv fs fs
+equivRefl : (fs : Filesystem name) -> Equiv fs fs
 equivRefl (MkFS [])         = MkEquiv [] []
 equivRefl (MkFS (e :: rest)) =
   let MkEquiv fwd bwd = equivRefl (MkFS rest)
@@ -449,7 +574,7 @@ equivTrans (MkEquiv fwd12 bwd12) (MkEquiv fwd23 bwd23) =
 ||| reflexivity witness underlying `equivRefl`, exposed as a reusable
 ||| building block for permutation-style equivalences.
 export
-allElemSelf : (es : List (Path, FSEntry)) -> All (\e => Elem e es) es
+allElemSelf : (es : List (Path name, FSEntry)) -> All (\e => Elem e es) es
 allElemSelf []        = []
 allElemSelf (x :: xs) = Here :: allThere (allElemSelf xs)
 
@@ -459,7 +584,7 @@ allElemSelf (x :: xs) = Here :: allThere (allElemSelf xs)
 ||| no primitive-equality reasoning. This is the order-independence lemma
 ||| that makes commuting independent operations an `Equiv` theorem.
 export
-equivSwapHead : (a, b : (Path, FSEntry)) -> (es : List (Path, FSEntry)) ->
+equivSwapHead : (a, b : (Path name, FSEntry)) -> (es : List (Path name, FSEntry)) ->
                 Equiv (MkFS (a :: b :: es)) (MkFS (b :: a :: es))
 equivSwapHead a b es =
   MkEquiv
@@ -472,8 +597,8 @@ equivSwapHead a b es =
 ||| Holds unconditionally — even when the two keys coincide — because
 ||| `Equiv` is order- and multiplicity-tolerant on the shared tail.
 export
-equivAddSwap : (p1 : Path) -> (e1 : FSEntry) ->
-               (p2 : Path) -> (e2 : FSEntry) -> (fs : Filesystem) ->
+equivAddSwap : (p1 : Path name) -> (e1 : FSEntry) ->
+               (p2 : Path name) -> (e2 : FSEntry) -> (fs : Filesystem name) ->
                Equiv (addEntry p1 e1 (addEntry p2 e2 fs))
                      (addEntry p2 e2 (addEntry p1 e1 fs))
 equivAddSwap p1 e1 p2 e2 (MkFS es) = equivSwapHead (p1, e1) (p2, e2) es

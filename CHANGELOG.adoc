@@ -11,6 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Changed — 2026-12-24 (Idris2 proofs: names, bytes, no axioms, the deny rule)
+
+- The Idris2 filesystem model is parametric in its name type: paths,
+  filesystems, operations and the undo state work for any name type with
+  decidable equality (route plan OD-68). `Filesystem.Names` fixes the
+  shell's names as byte lists, and file contents are byte lists too, with a
+  byte being `Fin 256` (OD-69).
+- The two registered axioms, `axStringEqRefl` and `axBits8EqRefl`, are
+  deleted, and no theorem needed them. The Idris2 layer has no axiom;
+  `.machine_readable/IDRIS2_AXIOMS.a2ml` lists none.
+- New `Filesystem.StateGuard` proves, for every name type, that an operation
+  whose target is not at or under the state directory, and the undo or redo
+  of one, leaves every entry at or under it unchanged (OD-70). It is a
+  theorem about the model. The rule's half for targets above the state
+  directory is open, because the model has no operation on a subtree.
+- `pathToString` renders paths root first. It rendered them leaf first, with
+  a trailing slash.
+- The `believe_me` gate failed, without a message, once no axiom was left.
+  It now passes an empty registry, and fails a `believe_me` in `Axioms.idr`
+  that has no registry entry, which it only warned about before.
+
 === Fixed — 2026-12-08 (changes that went around the handle on the session root)
 
 - `rmdir`, `cp`, `ln -s`, `chmod` and `chown`, and `undo`, `redo` and

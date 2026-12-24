@@ -68,6 +68,13 @@ permitted in the audit session)
 Verus contracts exist
 |===
 
+*Idris2 since 2026-12-24 (route plan OD-68 to OD-70).* The leg has no
+axiom: 8/8 modules build under `--total` with Idris2 0.8.0, and
+`.machine_readable/IDRIS2_AXIOMS.a2ml` lists none. Status `PROVEN`, about the
+model. The new `Filesystem.StateGuard` proves the deny rule's frame theorem
+on the path model; the rule's half for targets above the state directory is
+`OPEN`. Re-run locally; the CI receipt is the PR's `idris-verification` run.
+
 The toolchains above were installed outside Guix for this audit; each is an
 open §6 `deviation`, listed in the audit record. The Dedukti experiment adds two more,
 Lambdapi 4.0.0 and Dedukti, both from opam on an OCaml 4.14.2 switch (`open`; see
@@ -145,20 +152,21 @@ funext (#56 closed)
 `+multi_pass_same_start_same_result+` (#58 closed — only standard
 funext)
 
-|Idris2 |`+axStringEqRefl+` (primitive-eq axiom)
-|`+proofs/idris2/src/Filesystem/Axioms.idr:42+` |`+believe_me+`-backed;
-registered in `+.machine_readable/IDRIS2_AXIOMS.a2ml+`; CI-gated via
-`+.github/scripts/check-idris2-believe-me.sh+` (Q1-C pilot 2026-06-02
-PM)
+|Idris2 |(closed 2026-12-24) `+axStringEqRefl+` (primitive-eq axiom,
+Q1-C pilot 2026-06-02 PM) |`+proofs/idris2/src/Filesystem/Axioms.idr+`
+(deleted) |Retired by route plan OD-68: path names are any type with
+decidable equality, compared through `+decEq+`, so `+pathEqRefl+` and its
+converse `+pathEqSound+` are proved
 
-|Idris2 |`+axBits8EqRefl+` (primitive-eq axiom)
-|`+proofs/idris2/src/Filesystem/Axioms.idr:55+` |`+believe_me+`-backed;
-registered in `+.machine_readable/IDRIS2_AXIOMS.a2ml+`; CI-gated (same
-pilot)
+|Idris2 |(closed 2026-12-24) `+axBits8EqRefl+` (primitive-eq axiom, same
+pilot) |`+proofs/idris2/src/Filesystem/Axioms.idr+` (deleted) |Retired by
+route plan OD-69: a byte is `+Fin 256+`, so `+fileContentEqRefl+`,
+restated over `+decEq+`, is proved
 
-|Idris2 |`+axStringEqRefl+`, `+axBits8EqRefl+` — *the only remaining
-assumptions* |`+proofs/idris2/src/Filesystem/Axioms.idr+` |Primitive-eq
-reflexivity; see "`Idris2 layer fully closed`" below
+|Idris2 |none: `+.machine_readable/IDRIS2_AXIOMS.a2ml+` lists no axiom
+|`+proofs/idris2/src/Filesystem/Axioms.idr+` (kept, empty) |The
+`+believe_me+` gate passes with the empty registry; see "`Idris2 layer
+fully closed`" below
 |===
 
 *Idris2 holes by file — ALL CLOSED (grep against
@@ -198,13 +206,17 @@ model strengthening — tracked below).
 reversibility witnesses (`+TraceReversible+`, `+Undoable+`,
 `+Applicable+`) and proved by induction + the `+Maybe+`-monad laws.
 
-The two `+believe_me+`-backed axioms in `+Filesystem.Axioms+` remain
-(gated by `+.github/scripts/check-idris2-believe-me.sh+`); they are the
-irreducible primitive-`+String+`/`+Bits8+` equality boundary — morally
-identical to Idris2’s own `+DecEq String+` internals and to Agda’s
-`+postulate funext+`. Eliminating them would require an inductive
-(non-primitive) component representation, which trades a standard axiom
-for unnatural encoding overhead; it is explicitly NOT done.
+*Update 2026-12-24 (route plan OD-68, OD-69).* The two
+`+believe_me+`-backed axioms are retired. Until then this section called
+them the irreducible primitive-`+String+`/`+Bits8+` equality boundary and
+said that removing them was explicitly not done, because it would need an
+unnatural encoding. It needed none. The model is now parametric in its
+name type and compares names only through `+decEq+`; the shell's names are
+byte lists (`+Filesystem.Names+`), and a byte is `+Fin 256+`, whose
+decidable equality base proves by pattern matching. `+Filesystem.Axioms+`
+stays as the only allowed home for an axiom and holds none;
+`+.github/scripts/check-idris2-believe-me.sh+` passes with the empty
+registry and rejects any `+believe_me+` that is not registered.
 
 All `+partial+` markers were already cleared 2026-06-02 (PRs #108 +
 #109). The total `+partial+` count is zero.

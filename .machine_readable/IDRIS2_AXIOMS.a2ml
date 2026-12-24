@@ -17,50 +17,14 @@
 
 @a2ml-version: "0.1"
 @registry-kind: idris2-axioms
-@updated: "2026-07-01"
+@updated: "2026-12-24"
 @policy: "Q1-C pilot, soft believe_me policy with named + gated axioms"
 
-// 2026-07-01 (issue #151 root): the entire Idris2 proof layer was closed to
-// ZERO ?holes without adding any new axioms. This registry is unchanged at two
-// entries. These two are the irreducible primitive-String/Bits8 equality
-// boundary in intensional type theory — morally identical to Idris2's own
-// `DecEq String` internals (which also rest on `believe_me`) and to Agda's
-// `postulate funext`. Eliminating them would require representing path
-// components with a non-primitive inductive type, trading a standard axiom for
-// unnatural encoding overhead; that is deliberately NOT done. Note the restore-
-// direction reversibility theorems (rmdirMkdir/rmTouch/writeFile/cnoWrite) were
-// closed with canonical-form preconditions specifically so that NO `==`→`=`
-// soundness axiom was needed.
+// 2026-12-24: the registry is empty. The two former entries, axStringEqRefl
+// and axBits8EqRefl, were retired by owner ruling (route plan OD-68, OD-69):
+// the Idris2 model is parametric over name types with decidable equality, and
+// the shell's names and file contents are lists of bytes, `Fin 256`, compared
+// by pattern matching. History: proofs/idris2/README.adoc and
+// proofs/idris2/src/Filesystem/Axioms.idr.
 
-axioms:
-  - name: axStringEqRefl
-    location: proofs/idris2/src/Filesystem/Axioms.idr:42
-    type: "(s : String) -> (s == s) = True"
-    justification: |
-      Every Idris2 backend (Chez, Node, Racket) evaluates prim__strEq s s
-      to True for any String s. The type-checker cannot reduce primitive
-      String equality on opaque (non-literal) s, so we register the
-      operational fact as a named axiom.
-    morally-equivalent-to:
-      - Agda postulate funext (FilesystemModel.agda:161)
-      - Coq Axiom is_empty_dir_dec (posix_errors.v)
-    used-by:
-      - Filesystem.Model.pathEqRefl
-      - Filesystem.Model.entryEqRefl
-      - Filesystem.Model.equivRefl
-
-  - name: axBits8EqRefl
-    location: proofs/idris2/src/Filesystem/Axioms.idr:55
-    type: "(b : Bits8) -> (b == b) = True"
-    justification: |
-      Every Idris2 backend evaluates prim__eqBits8 b b to True for any
-      Bits8 b. Same operational reasoning as axStringEqRefl applied to
-      the byte-level primitive.
-    morally-equivalent-to:
-      - Agda postulate funext (FilesystemModel.agda:161)
-      - Coq Axiom is_empty_dir_dec (posix_errors.v)
-    used-by:
-      - Filesystem.Axioms.fileContentEqRefl
-      - Filesystem.Model.fsEntryEqRefl
-      - Filesystem.Model.entryEqRefl
-      - Filesystem.Model.equivRefl
+axioms: []
