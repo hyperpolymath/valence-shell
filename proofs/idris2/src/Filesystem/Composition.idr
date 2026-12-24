@@ -21,23 +21,23 @@ import Data.Nat
 
 ||| Abstract representation of filesystem operations
 public export
-data Operation : Type where
+data Operation : (name : Type) -> Type where
   ||| Create directory
-  OpMkdir : Path -> Operation
+  OpMkdir : Path name -> Operation name
   ||| Remove directory
-  OpRmdir : Path -> Operation
+  OpRmdir : Path name -> Operation name
   ||| Create file
-  OpTouch : Path -> Operation
+  OpTouch : Path name -> Operation name
   ||| Remove file
-  OpRm : Path -> Operation
+  OpRm : Path name -> Operation name
   ||| Write to file
-  OpWrite : Path -> FileContent -> Operation
+  OpWrite : Path name -> FileContent -> Operation name
 
 %name Operation op, op1, op2
 
 ||| Check if operation is reversible
 export
-isReversible : Operation -> Bool
+isReversible : Operation name -> Bool
 isReversible (OpMkdir _) = True
 isReversible (OpRmdir _) = True
 isReversible (OpTouch _) = True
@@ -46,7 +46,7 @@ isReversible (OpWrite _ _) = True
 
 ||| All operations are reversible in our model
 export
-allOpsReversible : (op : Operation) -> isReversible op = True
+allOpsReversible : (op : Operation name) -> isReversible op = True
 allOpsReversible (OpMkdir _) = Refl
 allOpsReversible (OpRmdir _) = Refl
 allOpsReversible (OpTouch _) = Refl
@@ -59,7 +59,7 @@ allOpsReversible (OpWrite _ _) = Refl
 
 ||| Compute the inverse of an operation
 export
-inverse : Operation -> Operation
+inverse : Operation name -> Operation name
 inverse (OpMkdir p) = OpRmdir p
 inverse (OpRmdir p) = OpMkdir p
 inverse (OpTouch p) = OpRm p
@@ -68,7 +68,7 @@ inverse (OpWrite p content) = OpWrite p content  -- Need old content!
 
 ||| Inverse of inverse is identity
 export
-inverseInvolution : (op : Operation) -> inverse (inverse op) = op
+inverseInvolution : (op : Operation name) -> inverse (inverse op) = op
 inverseInvolution (OpMkdir p) = Refl
 inverseInvolution (OpRmdir p) = Refl
 inverseInvolution (OpTouch p) = Refl
@@ -88,7 +88,7 @@ inverseInvolution (OpWrite p c) = Refl
 ||| Precondition-aware variants live in `Filesystem.Operations` for
 ||| theorem-proving contexts; this one is for sequence composition.
 public export
-applyOp : Operation -> Filesystem -> Filesystem
+applyOp : DecEq name => Operation name -> Filesystem name -> Filesystem name
 applyOp (OpMkdir p) fs   = addEntry p Dir fs
 applyOp (OpRmdir p) fs   = removeEntry p fs
 applyOp (OpTouch p) fs   = addEntry p (File []) fs
@@ -97,7 +97,7 @@ applyOp (OpWrite p c) fs = updateEntry p (File c) fs
 
 ||| Apply a sequence of operations
 public export
-applySequence : List Operation -> Filesystem -> Filesystem
+applySequence : DecEq name => List (Operation name) -> Filesystem name -> Filesystem name
 applySequence [] fs = fs
 applySequence (op :: ops) fs = applySequence ops (applyOp op fs)
 
@@ -111,7 +111,7 @@ applySequence (op :: ops) fs = applySequence ops (applyOp op fs)
 ||| it. The subtractive and write operations are always applicable in this
 ||| (redo) sense.
 public export
-Applicable : Operation -> Filesystem -> Type
+Applicable : DecEq name => Operation name -> Filesystem name -> Type
 Applicable (OpMkdir p)   fs = lookup p (entries fs) = Nothing
 Applicable (OpTouch p)   fs = lookup p (entries fs) = Nothing
 Applicable (OpRmdir p)   fs = Unit
@@ -125,7 +125,7 @@ Applicable (OpWrite p c) fs = Unit
 ||| cases: additive ops via `removeAddAbsent` (needing `Applicable`),
 ||| subtractive ops via `removeAddRemove`, the write op via `updateOverwrite`.
 export
-opInvOpId : (op : Operation) -> (fs : Filesystem) -> Applicable op fs ->
+opInvOpId : DecEq name => (op : Operation name) -> (fs : Filesystem name) -> Applicable op fs ->
             applyOp op (applyOp (inverse op) (applyOp op fs)) = applyOp op fs
 opInvOpId (OpMkdir p) fs prf =
   cong (addEntry p Dir) (removeAddAbsent p Dir fs prf)
@@ -144,8 +144,9 @@ opInvOpId (OpWrite p c) fs _ =
 ||| Sequences can be split and reversed independently.
 export
 sequenceSplit :
-  (ops1, ops2 : List Operation) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (ops1, ops2 : List (Operation name)) ->
+  (fs : Filesystem name) ->
   applySequence (ops1 ++ ops2) fs =
   applySequence ops2 (applySequence ops1 fs)
 sequenceSplit [] ops2 fs = Refl
@@ -171,12 +172,13 @@ reverseConcat xs ys = sym (revAppend xs ys)
 ||| information): the real content of "the sequence can be undone" is that
 ||| each step's inverse actually restores that step's input state.
 public export
-data TraceReversible : List Operation -> Filesystem -> Type where
+data TraceReversible : DecEq name => List (Operation name) -> Filesystem name -> Type where
   ||| The empty trace is reversible from any state.
-  TNil : TraceReversible [] fs
+  TNil : DecEq name => {0 fs : Filesystem name} -> TraceReversible [] fs
   ||| A `op :: ops` trace is reversible from `fs` when `op` inverts at `fs`
   ||| and `ops` is reversible from the resulting state `applyOp op fs`.
-  TCons : {0 op : Operation} -> {0 ops : List Operation} -> {0 fs : Filesystem} ->
+  TCons : DecEq name => {0 op : Operation name} -> {0 ops : List (Operation name)} ->
+          {0 fs : Filesystem name} ->
           (applyOp (inverse op) (applyOp op fs) = fs) ->
           TraceReversible ops (applyOp op fs) ->
           TraceReversible (op :: ops) fs
@@ -196,8 +198,9 @@ reverseCons x xs = reverseConcat [x] xs
 ||| stitched together with `reverseCons` and `sequenceSplit`.
 export
 sequenceReversible :
-  (ops : List Operation) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (ops : List (Operation name)) ->
+  (fs : Filesystem name) ->
   TraceReversible ops fs ->
   applySequence (reverse (map Composition.inverse ops)) (applySequence ops fs) = fs
 sequenceReversible [] fs TNil = Refl
@@ -225,8 +228,9 @@ sequenceReversible (op :: ops) fs (TCons revOp rest) =
 ||| `mkdirRmdirReversible`, …).
 export
 compositionReversible :
-  (op1, op2 : Operation) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (op1, op2 : Operation name) ->
+  (fs : Filesystem name) ->
   (rev1 : applyOp (inverse op1) (applyOp op1 (applyOp op2 fs)) = applyOp op2 fs) ->
   (rev2 : applyOp (inverse op2) (applyOp op2 fs) = fs) ->
   applyOp (inverse op2) (applyOp (inverse op1) (applyOp op1 (applyOp op2 fs))) = fs
@@ -238,36 +242,36 @@ compositionReversible op1 op2 fs rev1 rev2 = rewrite rev1 in rev2
 
 ||| Undo/redo state with operation history
 public export
-record UndoState where
+record UndoState (name : Type) where
   constructor MkUndoState
   ||| Current filesystem
-  current : Filesystem
+  current : Filesystem name
   ||| Undo stack (operations that can be undone)
-  undoStack : List Operation
+  undoStack : List (Operation name)
   ||| Redo stack (operations that can be redone)
-  redoStack : List Operation
+  redoStack : List (Operation name)
 
 ||| Initial undo state
 export
-initialUndoState : Filesystem -> UndoState
+initialUndoState : Filesystem name -> UndoState name
 initialUndoState fs = MkUndoState fs [] []
 
 ||| Execute an operation and add to undo stack
 public export
-execute : Operation -> UndoState -> UndoState
+execute : DecEq name => Operation name -> UndoState name -> UndoState name
 execute op (MkUndoState fs undos redos) =
   MkUndoState (applyOp op fs) (op :: undos) []  -- Clear redo stack
 
 ||| Undo the last operation
 public export
-undo : UndoState -> Maybe UndoState
+undo : DecEq name => UndoState name -> Maybe (UndoState name)
 undo (MkUndoState fs [] redos) = Nothing  -- Nothing to undo
 undo (MkUndoState fs (op :: undos) redos) =
   Just $ MkUndoState (applyOp (Composition.inverse op) fs) undos (op :: redos)
 
 ||| Redo the last undone operation
 public export
-redo : UndoState -> Maybe UndoState
+redo : DecEq name => UndoState name -> Maybe (UndoState name)
 redo (MkUndoState fs undos []) = Nothing  -- Nothing to redo
 redo (MkUndoState fs undos (op :: redos)) =
   Just $ MkUndoState (applyOp op fs) (op :: undos) redos
@@ -283,8 +287,9 @@ redo (MkUndoState fs undos (op :: redos)) =
 ||| Maybe-monadic `undo >>= redo` shape.
 export
 undoRedoIdentity :
-  (state : UndoState) ->
-  (op : Operation) ->
+  DecEq name =>
+  (state : UndoState name) ->
+  (op : Operation name) ->
   Applicable op (current state) ->
   (Composition.undo (execute op state) >>= Composition.redo) = Just (execute op state)
 undoRedoIdentity (MkUndoState fs u r) op prf =
@@ -333,12 +338,12 @@ applyNSnoc (S k) f x =
 ||| witness records, level by level, that `undo` then `redo` returns to the
 ||| same state — the undo/redo-stack analogue of `TraceReversible`.
 public export
-data Undoable : Nat -> UndoState -> Type where
+data Undoable : DecEq name => Nat -> UndoState name -> Type where
   ||| Zero undos: trivially undoable.
-  UZ : Undoable Z st
+  UZ : DecEq name => {0 st : UndoState name} -> Undoable Z st
   ||| One undo to `s'` that a `redo` cancels, then `n` more from `s'`.
-  US : {0 st : UndoState} -> {0 n : Nat} ->
-       (s' : UndoState) ->
+  US : DecEq name => {0 st : UndoState name} -> {0 n : Nat} ->
+       (s' : UndoState name) ->
        undo st = Just s' ->
        redo s' = Just st ->
        Undoable n s' ->
@@ -357,7 +362,8 @@ data Undoable : Nat -> UndoState -> Type where
 ||| `undo`/`redo` fields close the round-trip.
 export
 undoRedoComposition :
-  (state : UndoState) ->
+  DecEq name =>
+  (state : UndoState name) ->
   (n : Nat) ->
   Undoable n state ->
   (applyN n Composition.undo state >>= applyN n Composition.redo) = Just state
@@ -387,9 +393,10 @@ undoRedoComposition state (S n) (US s' uEq rEq inner) =
 ||| component and still breaks this law.)
 export
 redoUndoIdentity :
-  (fs : Filesystem) ->
-  (undos, redos : List Operation) ->
-  (op : Operation) ->
+  DecEq name =>
+  (fs : Filesystem name) ->
+  (undos, redos : List (Operation name)) ->
+  (op : Operation name) ->
   applyOp (Composition.inverse op) (applyOp op fs) = fs ->
   (Composition.redo (MkUndoState fs undos (op :: redos)) >>= Composition.undo)
     = Just (MkUndoState fs undos (op :: redos))
@@ -404,8 +411,9 @@ redoUndoIdentity fs undos redos op prf =
 ||| already fixes the undo stack that the second undo reads.
 export
 undoRedoUndoIdentity :
-  (state : UndoState) ->
-  (op : Operation) ->
+  DecEq name =>
+  (state : UndoState name) ->
+  (op : Operation name) ->
   Applicable op (current state) ->
   ((Composition.undo (execute op state) >>= Composition.redo) >>= Composition.undo)
     = Composition.undo (execute op state)
@@ -415,12 +423,12 @@ undoRedoUndoIdentity state op prf =
 ||| A state is `n`-fold redoable when each of the next `n` redos is exactly
 ||| cancelled by an undo. The mirror image of `Undoable`.
 public export
-data Redoable : Nat -> UndoState -> Type where
+data Redoable : DecEq name => Nat -> UndoState name -> Type where
   ||| Zero redos: trivially redoable.
-  RZ : Redoable Z st
+  RZ : DecEq name => {0 st : UndoState name} -> Redoable Z st
   ||| One redo to `s'` that an `undo` cancels, then `n` more from `s'`.
-  RS : {0 st : UndoState} -> {0 n : Nat} ->
-       (s' : UndoState) ->
+  RS : DecEq name => {0 st : UndoState name} -> {0 n : Nat} ->
+       (s' : UndoState name) ->
        redo st = Just s' ->
        undo s' = Just st ->
        Redoable n s' ->
@@ -431,9 +439,10 @@ data Redoable : Nat -> UndoState -> Type where
 ||| the same premise as `redoUndoIdentity`.
 export
 redoableStep :
-  (fs : Filesystem) ->
-  (undos, redos : List Operation) ->
-  (op : Operation) ->
+  DecEq name =>
+  (fs : Filesystem name) ->
+  (undos, redos : List (Operation name)) ->
+  (op : Operation name) ->
   applyOp (Composition.inverse op) (applyOp op fs) = fs ->
   Redoable n (MkUndoState (applyOp op fs) (op :: undos) redos) ->
   Redoable (S n) (MkUndoState fs undos (op :: redos))
@@ -449,7 +458,8 @@ redoableStep fs undos redos op prf rest =
 ||| and `redo` exchanged.
 export
 redoUndoComposition :
-  (state : UndoState) ->
+  DecEq name =>
+  (state : UndoState name) ->
   (n : Nat) ->
   Redoable n state ->
   (applyN n Composition.redo state >>= applyN n Composition.undo) = Just state

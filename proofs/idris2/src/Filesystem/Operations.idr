@@ -19,13 +19,13 @@ import Decidable.Equality
 
 ||| Precondition for mkdir: parent must exist, path must not exist
 public export
-data MkdirPrecondition : Path -> Filesystem -> Type where
+data MkdirPrecondition : DecEq name => Path name -> Filesystem name -> Type where
   ||| Root cannot be created (already exists)
   ||| For non-root paths:
   |||   - Parent must exist and be a directory
   |||   - Path itself must not exist
-  MkMkdirPre : {p : Path} ->
-               {fs : Filesystem} ->
+  MkMkdirPre : DecEq name => {p : Path name} ->
+               {fs : Filesystem name} ->
                (notRoot : p = Root -> Void) ->
                (parentExists : case parent p of
                                  Nothing => Void
@@ -35,9 +35,9 @@ data MkdirPrecondition : Path -> Filesystem -> Type where
 
 ||| Precondition for rmdir: path must exist, must be directory, must be empty
 public export
-data RmdirPrecondition : Path -> Filesystem -> Type where
-  MkRmdirPre : {p : Path} ->
-               {fs : Filesystem} ->
+data RmdirPrecondition : DecEq name => Path name -> Filesystem name -> Type where
+  MkRmdirPre : DecEq name => {p : Path name} ->
+               {fs : Filesystem name} ->
                (notRoot : p = Root -> Void) ->
                (pathExists : pathExists p fs = True) ->
                (isDir : isDirectory p fs = True) ->
@@ -46,9 +46,9 @@ data RmdirPrecondition : Path -> Filesystem -> Type where
 
 ||| Precondition for touch: parent must exist, path must not exist
 public export
-data TouchPrecondition : Path -> Filesystem -> Type where
-  MkTouchPre : {p : Path} ->
-               {fs : Filesystem} ->
+data TouchPrecondition : DecEq name => Path name -> Filesystem name -> Type where
+  MkTouchPre : DecEq name => {p : Path name} ->
+               {fs : Filesystem name} ->
                (notRoot : p = Root -> Void) ->
                (parentExists : case parent p of
                                  Nothing => Void
@@ -58,9 +58,9 @@ data TouchPrecondition : Path -> Filesystem -> Type where
 
 ||| Precondition for rm: path must exist and be a file
 public export
-data RmPrecondition : Path -> Filesystem -> Type where
-  MkRmPre : {p : Path} ->
-            {fs : Filesystem} ->
+data RmPrecondition : DecEq name => Path name -> Filesystem name -> Type where
+  MkRmPre : DecEq name => {p : Path name} ->
+            {fs : Filesystem name} ->
             (pathExists : pathExists p fs = True) ->
             (isAFile : isFile p fs = True) ->
             RmPrecondition p fs
@@ -74,10 +74,10 @@ data RmPrecondition : Path -> Filesystem -> Type where
 ||| Requires proof that preconditions hold.
 ||| Adds directory entry to filesystem.
 export
-mkdir : (p : Path) ->
-        (fs : Filesystem) ->
+mkdir : DecEq name => (p : Path name) ->
+        (fs : Filesystem name) ->
         {auto prf : MkdirPrecondition p fs} ->
-        Filesystem
+        Filesystem name
 mkdir p fs = addEntry p Dir fs
 
 ||| Remove a directory
@@ -85,10 +85,10 @@ mkdir p fs = addEntry p Dir fs
 ||| Requires proof that directory exists and is empty.
 ||| Removes directory entry from filesystem.
 export
-rmdir : (p : Path) ->
-        (fs : Filesystem) ->
+rmdir : DecEq name => (p : Path name) ->
+        (fs : Filesystem name) ->
         {auto prf : RmdirPrecondition p fs} ->
-        Filesystem
+        Filesystem name
 rmdir p fs = removeEntry p fs
 
 ||| Create a file (touch)
@@ -96,10 +96,10 @@ rmdir p fs = removeEntry p fs
 ||| Requires proof that preconditions hold.
 ||| Creates empty file.
 export
-touch : (p : Path) ->
-        (fs : Filesystem) ->
+touch : DecEq name => (p : Path name) ->
+        (fs : Filesystem name) ->
         {auto prf : TouchPrecondition p fs} ->
-        Filesystem
+        Filesystem name
 touch p fs = addEntry p (File []) fs
 
 ||| Remove a file
@@ -107,21 +107,21 @@ touch p fs = addEntry p (File []) fs
 ||| Requires proof that file exists.
 ||| Removes file entry from filesystem.
 export
-rm : (p : Path) ->
-     (fs : Filesystem) ->
+rm : DecEq name => (p : Path name) ->
+     (fs : Filesystem name) ->
      {auto prf : RmPrecondition p fs} ->
-     Filesystem
+     Filesystem name
 rm p fs = removeEntry p fs
 
 ||| Write content to a file
 |||
 ||| Requires file to exist.
 export
-writeFile : (p : Path) ->
+writeFile : DecEq name => (p : Path name) ->
             (content : FileContent) ->
-            (fs : Filesystem) ->
+            (fs : Filesystem name) ->
             {auto prf : isFile p fs = True} ->
-            Filesystem
+            Filesystem name
 writeFile p content fs = updateEntry p (File content) fs
 
 --------------------------------------------------------------------------------
@@ -145,8 +145,9 @@ writeFile p content fs = updateEntry p (File content) fs
 ||| precedent of stating the true theorem over a fabricated one.
 export
 mkdirRmdirReversible :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   {auto mkdirPrf : MkdirPrecondition p fs} ->
   {auto rmdirPrf : RmdirPrecondition p (mkdir p fs)} ->
   rmdir p (mkdir p fs) = fs
@@ -171,8 +172,9 @@ mkdirRmdirReversible p fs {mkdirPrf = MkMkdirPre _ _ pne} =
 ||| strengthening.)
 export
 rmdirMkdirReversible :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   {auto rmdirPrf : RmdirPrecondition p fs} ->
   {auto mkdirPrf : MkdirPrecondition p (rmdir p fs)} ->
   (canonical : entries fs = (p, Dir) :: filter (keepIfNotP p) (entries fs)) ->
@@ -187,8 +189,9 @@ rmdirMkdirReversible p (MkFS es) canonical = cong MkFS (sym canonical)
 ||| the touch precondition's `pathNotExists` field.
 export
 touchRmReversible :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   {auto touchPrf : TouchPrecondition p fs} ->
   rm p (touch p fs)
      {prf = MkRmPre (pathExistsAfterAdd p (File []) fs)
@@ -206,8 +209,9 @@ touchRmReversible p fs {touchPrf = MkTouchPre _ _ pne} =
 ||| NoDupKeys invariant (a shadowed `(p, _)` would be lost by `rm`).
 export
 rmTouchReversible :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   {auto rmPrf : RmPrecondition p fs} ->
   {auto touchPrf : TouchPrecondition p (rm p fs)} ->
   (canonical : entries fs = (p, File []) :: filter (keepIfNotP p) (entries fs)) ->
@@ -226,10 +230,11 @@ rmTouchReversible p (MkFS es) canonical = cong MkFS (sym canonical)
 ||| side condition (which alone did not rule out a shadowing duplicate).
 export
 writeFileReversible :
-  (p : Path) ->
+  DecEq name =>
+  (p : Path name) ->
   (newContent : FileContent) ->
   (old : FileContent) ->
-  (fs : Filesystem) ->
+  (fs : Filesystem name) ->
   {auto prf : isFile p fs = True} ->
   {auto prfPreserved : isFile p (writeFile p newContent fs) = True} ->
   (canonical : entries fs
@@ -257,8 +262,9 @@ writeFileReversible p newContent old fs canonical =
 ||| applications are well-formed.
 export
 operationIndependence :
-  (p1, p2 : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p1, p2 : Path name) ->
+  (fs : Filesystem name) ->
   {auto prf1 : MkdirPrecondition p1 fs} ->
   {auto prf2 : MkdirPrecondition p2 fs} ->
   {auto prf1after : MkdirPrecondition p1 (mkdir p2 fs)} ->
@@ -273,8 +279,9 @@ operationIndependence p1 p2 fs = equivAddSwap p1 Dir p2 Dir fs
 ||| mkdir on existing directory followed by rmdir is identity
 export
 cnoMkdirExisting :
-  (p : Path) ->
-  (fs : Filesystem) ->
+  DecEq name =>
+  (p : Path name) ->
+  (fs : Filesystem name) ->
   (exists : pathExists p fs = True) ->
   (isDir : isDirectory p fs = True) ->
   -- mkdir fails, so this is identity
@@ -308,9 +315,10 @@ cnoMkdirExisting p fs exists isDir = Refl
 ||| axiom-free closure.
 export
 cnoWriteSameContent :
-  (p : Path) ->
+  DecEq name =>
+  (p : Path name) ->
   (c : FileContent) ->
-  (fs : Filesystem) ->
+  (fs : Filesystem name) ->
   {auto prf : isFile p fs = True} ->
   (canonical : entries fs = (p, File c) :: filter (keepIfNotP p) (entries fs)) ->
   Equiv (writeFile p c fs) fs
