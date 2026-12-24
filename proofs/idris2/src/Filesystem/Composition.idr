@@ -75,6 +75,24 @@ inverseInvolution (OpTouch p) = Refl
 inverseInvolution (OpRm p) = Refl
 inverseInvolution (OpWrite p c) = Refl
 
+||| The one path an operation reads or changes.
+public export
+target : Operation name -> Path name
+target (OpMkdir p) = p
+target (OpRmdir p) = p
+target (OpTouch p) = p
+target (OpRm p) = p
+target (OpWrite p _) = p
+
+||| Undoing an operation acts on the path the operation acted on.
+export
+targetInverse : (op : Operation name) -> target (inverse op) = target op
+targetInverse (OpMkdir p) = Refl
+targetInverse (OpRmdir p) = Refl
+targetInverse (OpTouch p) = Refl
+targetInverse (OpRm p) = Refl
+targetInverse (OpWrite p c) = Refl
+
 --------------------------------------------------------------------------------
 -- Operation Application
 --------------------------------------------------------------------------------
@@ -252,7 +270,7 @@ record UndoState (name : Type) where
   redoStack : List (Operation name)
 
 ||| Initial undo state
-export
+public export
 initialUndoState : Filesystem name -> UndoState name
 initialUndoState fs = MkUndoState fs [] []
 

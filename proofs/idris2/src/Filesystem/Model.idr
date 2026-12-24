@@ -446,6 +446,60 @@ removeAddRemove p e (MkFS es) =
   cong MkFS (rewrite keepSelfFalse p e in filterIdem (keepIfNotP p) es)
 
 --------------------------------------------------------------------------------
+-- Frame lemmas: what a change at one path leaves alone
+--
+-- Each operation of the model changes the entry at one path. These lemmas
+-- say that every other path sees the entry it saw before. They close on
+-- `pathEqSound`, so they hold for every name type.
+--------------------------------------------------------------------------------
+
+||| The empty filesystem has no entry at any path.
+export
+getEntryEmpty : DecEq name => (p : Path name) -> getEntry p Model.empty = Nothing
+getEntryEmpty p = Refl
+
+||| Adding an entry at `t` leaves the entry at every other path as it was.
+export
+getEntryAddOther : DecEq name => (t, q : Path name) -> (e : FSEntry) ->
+                   (fs : Filesystem name) -> Not (t = q) ->
+                   getEntry q (addEntry t e fs) = getEntry q fs
+getEntryAddOther t q e (MkFS es) ne with (q == t) proof qt
+  getEntryAddOther t q e (MkFS es) ne | True = void (ne (sym (pathEqSound q t qt)))
+  getEntryAddOther t q e (MkFS es) ne | False = Refl
+
+||| Filtering out the key `t` leaves the lookup of every other key as it was.
+export
+lookupRemoveOther : DecEq name => (t, q : Path name) ->
+                    (es : List (Path name, FSEntry)) -> Not (t = q) ->
+                    lookup q (filter (keepIfNotP t) es) = lookup q es
+lookupRemoveOther t q [] ne = Refl
+lookupRemoveOther t q ((k, v) :: rest) ne with (t == k) proof tk
+  lookupRemoveOther t q ((k, v) :: rest) ne | True with (q == k) proof qk
+    lookupRemoveOther t q ((k, v) :: rest) ne | True | True =
+      void (ne (trans (pathEqSound t k tk) (sym (pathEqSound q k qk))))
+    lookupRemoveOther t q ((k, v) :: rest) ne | True | False =
+      lookupRemoveOther t q rest ne
+  lookupRemoveOther t q ((k, v) :: rest) ne | False with (q == k) proof qk
+    lookupRemoveOther t q ((k, v) :: rest) ne | False | True = Refl
+    lookupRemoveOther t q ((k, v) :: rest) ne | False | False =
+      lookupRemoveOther t q rest ne
+
+||| Removing the entry at `t` leaves the entry at every other path as it was.
+export
+getEntryRemoveOther : DecEq name => (t, q : Path name) -> (fs : Filesystem name) ->
+                      Not (t = q) -> getEntry q (removeEntry t fs) = getEntry q fs
+getEntryRemoveOther t q (MkFS es) ne = lookupRemoveOther t q es ne
+
+||| Updating the entry at `t` leaves the entry at every other path as it was.
+export
+getEntryUpdateOther : DecEq name => (t, q : Path name) -> (e : FSEntry) ->
+                      (fs : Filesystem name) -> Not (t = q) ->
+                      getEntry q (updateEntry t e fs) = getEntry q fs
+getEntryUpdateOther t q e fs ne =
+  trans (getEntryAddOther t q e (removeEntry t fs) ne)
+        (getEntryRemoveOther t q fs ne)
+
+--------------------------------------------------------------------------------
 -- Filesystem Equivalence (Q5 option 3: propositional `All` / `Elem`)
 --
 -- 2026-06-03 migration: the previous `equiv : Filesystem -> Filesystem
