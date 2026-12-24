@@ -51,18 +51,22 @@ is proven; wiring it irrefutably to the code is the remaining research problem.
 **0 real gaps.** Re-verified 2026-07-16 with `coqc` + `Print Assumptions` under
 Coq 8.18.0: the full Coq tree compiles with zero `admit`/`Admitted`/`Axiom`
 markers, and the load-bearing theorems are *Closed under the global context* or
-depend only on standard `functional_extensionality`. The two remaining items are
-standard/justified axioms, not gaps:
+depend only on standard `functional_extensionality`. None of the items below is
+a gap:
 
 | Item | System | Nature |
 |------|--------|--------|
 | `obliterate_overwrites_all_blocks` | Coq | **CLOSED** (was the one real gap) — *Closed under the global context* |
 | `is_empty_dir_dec` | Coq | Justified axiom (infinite-domain decidability) |
-| `funext` | Agda | Structural axiom (function extensionality; standard in intensional type theory) |
+| `funext` | Agda | **REMOVED** 2026-11-09 (valence-shell#223): filesystem equality is pointwise |
 
 The **Idris2 ABI layer is hole-free** (builds under `--total`, closed via issue
-#151 / PR #152), with 2 registered primitive-equality axioms (`axStringEqRefl`,
-`axBits8EqRefl`) gated by `.github/scripts/check-idris2-believe-me.sh`.
+#151 / PR #152) and has no axiom since 2026-12-24: the primitive-equality
+axioms `axStringEqRefl` and `axBits8EqRefl` were retired (route plan OD-68,
+OD-69), and `.github/scripts/check-idris2-believe-me.sh` rejects any
+unregistered `believe_me`. `Filesystem.StateGuard` proves the state-directory
+deny rule on the path model, for the half of the rule the model's operations
+need (OD-70).
 
 ## Feature reality check
 

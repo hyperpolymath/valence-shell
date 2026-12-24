@@ -457,6 +457,53 @@ recovery copies must be scrubbed by recorded path; ambiguous or damaged
 copies block irreversible deletion until C5 supplies explicit recovery.
 |===
 
+A fifth set, given by selector on 2026-12-08 and 2026-12-24, fixes the name
+and content types of the Idris2 filesystem model and how far its proof of
+the deny rule goes:
+
+[cols="1,4,5",options="header"]
+|===
+|# |Ruling |Effect
+
+|*OD-68* |*The Idris2 filesystem model is made parametric in its name type,
+in a pull request of its own after C3* (2026-12-08).
+|Chosen over keeping C3's deny-rule proof over abstract names, whose link to
+the model would have stayed argued; over a registered soundness axiom for
+`String` `==`; and over base's `DecEq String`, which rests on `believe_me`
+outside this repository's gate. Path names may be of any type with decidable
+equality and are compared only through `decEq`, so `pathEqRefl` no longer
+uses `axStringEqRefl`, and its converse `pathEqSound` is proved. The ruling
+kept `String` at the edge where the model meets the shell; OD-69 changed
+that.
+
+|*OD-69* |*Names and file contents are bytes, and the Idris2 layer has no
+axiom* (2026-12-24).
+|Chosen over `String` names with a second registered axiom, over leaving the
+name type unfixed, and over base's `DecEq String`; for contents, over keeping
+`axBits8EqRefl` or deleting the three lemmas it backed. The shell gets names
+as `OsStr`, which on Linux may be any bytes; a `String` cannot hold a name
+that is not UTF-8. A byte is `Fin 256`, compared by pattern matching.
+`Filesystem.Names` fixes `Name = List Byte`, checks by evaluation that name
+comparison and the deny rule compute at it, including on the name 0xFF, and
+instantiates the undo and redo law there. Both axioms are deleted,
+`.machine_readable/IDRIS2_AXIOMS.a2ml` lists none, and the `believe_me` gate,
+which failed without a message on an empty registry, passes.
+
+|*OD-70* |*The deny rule is proved over the model's own operations now; its
+subtree half stays open* (2026-12-24).
+|Chosen over adding move and subtree removal to the model in the same pull
+request, which would change the model's operation set and deserves its own
+review, and over leaving the theorem to a later one. `Filesystem.StateGuard`
+proves, for every name type, that an operation whose target is not at or
+under the state directory, and the undo or redo of one, leaves every entry at
+or under it unchanged, and so does every run of such executes, undos and
+redos from a fresh shell. Only that half of the rule is used, because each
+operation of the model changes one path. The other half, no target above the
+state directory, guards against recursive removal and renaming of a subtree.
+It is an open obligation until the model has those operations. `ruleNeeded`
+shows that the claim fails without the rule.
+|===
+
 '''''
 
 == 0. Bottom line
@@ -1691,3 +1738,31 @@ unproved. Creusot/Pearlite and Verus obligations are pending; no application
 verification result is claimed for either. The distinct-root overlap
 registry of G2, non-Unix operation, external-command isolation, C4's content
 store and C5's explicit damaged-state recovery remain open.
+
+[[idris2-names-result]]
+== Idris2 names, bytes and the deny rule: evidence (2026-12-24)
+
+The change for OD-68 to OD-70 builds with Idris2 0.8.0 under `--total`: eight
+modules, no holes, no `partial` definition and no `believe_me`. Deleting each
+former axiom and rebuilding showed that no theorem needed it. The undo and
+redo theorems of `Composition` and the reversibility theorems of `Operations`
+now hold for every name type with decidable equality, without an axiom.
+`Filesystem.Names` evaluates them at byte names.
+
+`Filesystem.StateGuard` adds the frame theorem of OD-70. Planted controls
+were rejected: claiming that the rule passes the state directory, an entry
+under it or the root above it; claiming two different bytes equal; and
+executing an operation on an entry under the state directory with another
+path's proof that it passes. The `believe_me` gate was checked against seven
+trees: it passes this one, `main`'s tree with two registered axioms, a tree
+with one axiom added in `Axioms.idr` and registered, and a
+tree whose only mentions are in comments. It fails a `believe_me` outside
+`Axioms.idr`, an unregistered one inside it, and a registry entry with no
+axiom.
+
+These are model results. That the Rust shell's names are these byte lists,
+that its identity check in `session_state.rs` implements the rule, and that
+its undo and redo refine the model are not proved. The half of the rule for
+targets above the state directory has no model operation to act on yet.
+`StateProtection` (identity model) and `StateGuard` (path model) do not imply
+each other.

@@ -12,50 +12,35 @@ The sections follow the
 
 ## (a) Discharged in this repo
 
-No discharged entries in this register. Historical closures are recorded in
-the proof audit linked above.
+All three escape hatches that the gate found at that revision are gone.
+
+- `proofs/agda/FilesystemModel.agda` — `funext` postulate. Removed on
+  2026-11-09 (valence-shell#223): filesystem equality is now pointwise, and
+  the Agda tree checks under `--safe --without-K --cubical-compatible`.
+- `proofs/idris2/src/Filesystem/Axioms.idr` — `axStringEqRefl`, reflexivity
+  of primitive `String` equality, `believe_me`-backed. Removed on 2026-12-24
+  (route plan OD-68, OD-69): path names are now any type with decidable
+  equality, compared through `decEq`, so `pathEqRefl` and its converse
+  `pathEqSound` are proved.
+- `proofs/idris2/src/Filesystem/Axioms.idr` — `axBits8EqRefl`, reflexivity
+  of primitive `Bits8` equality, `believe_me`-backed. Removed on 2026-12-24
+  (OD-69): a byte is `Fin 256`, compared by pattern matching, so
+  `fileContentEqRefl`, restated over `decEq`, is proved.
+
+`Filesystem.Axioms` stays as the only allowed home for an Idris2 axiom and
+holds none; the [axiom registry](../.machine_readable/IDRIS2_AXIOMS.a2ml) is
+empty, and `.github/scripts/check-idris2-believe-me.sh` rejects any
+`believe_me` that is not registered.
 
 ## (b) Budgeted — tested with refutation budget
 
-None. This register makes no claim of a measured refutation budget for the
-assumptions below.
+None.
 
 ## (c) Necessary axiom
 
-- `proofs/agda/FilesystemModel.agda:161` — `funext` postulate.
-  - **Justification**: the filesystem is represented as a function from paths
-    to optional nodes. Pointwise equality needs functional extensionality to
-    yield propositional equality of filesystems in the current intensional
-    Agda model. This is an explicit assumption, not a proof term derived in
-    that model; changing to cubical Agda would change the proof foundation.
-  - **Citation**: the source uses `Extensionality lzero lzero` from
-    `Axiom.Extensionality.Propositional` in the Agda standard library and cites
-    the HoTT Book, Axiom 2.9.3. See the
-    [declaration and justification](../proofs/agda/FilesystemModel.agda).
-
-- `proofs/idris2/src/Filesystem/Axioms.idr:44` — `axStringEqRefl`.
-  - **Justification**: the current Idris2 model assumes primitive String
-    equality is reflexive on opaque values. The type checker cannot reduce
-    that primitive equality for an arbitrary String, so the existing
-    `believe_me` term supplies `(s == s) = True`. This trusts the backend's
-    primitive equality semantics; it is not a general equality soundness
-    axiom. Removing it would require a constructive equality representation
-    or an appropriate primitive-equality proof.
-  - **Citation**: the named axiom and its operational rationale are in
-    [Filesystem.Axioms](../proofs/idris2/src/Filesystem/Axioms.idr), with its
-    consumers recorded under `axStringEqRefl` in the
-    [existing axiom registry](../.machine_readable/IDRIS2_AXIOMS.a2ml).
-
-- `proofs/idris2/src/Filesystem/Axioms.idr:57` — `axBits8EqRefl`.
-  - **Justification**: the same primitive-equality boundary applies to Bits8.
-    The existing `believe_me` term supplies `(b == b) = True` for opaque bytes.
-    `fileContentEqRefl` then lifts this assumption structurally to byte lists;
-    the list proof introduces no additional axiom. Eliminating the assumption
-    requires a constructive byte representation or a primitive-equality proof.
-  - **Citation**: see
-    [Filesystem.Axioms](../proofs/idris2/src/Filesystem/Axioms.idr) and the
-    `axBits8EqRefl` entry in the
-    [existing axiom registry](../.machine_readable/IDRIS2_AXIOMS.a2ml).
+None in this repo's sources. Coq's `is_empty_dir_dec` is a theorem proved
+with the standard library's classical axioms, not a custom axiom, and is
+recorded in [the proof audit](PROOF_HOLES_AUDIT.adoc).
 
 ## (d) DEBT — actively to be closed
 

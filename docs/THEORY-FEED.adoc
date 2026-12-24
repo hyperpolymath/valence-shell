@@ -635,7 +635,7 @@ Applied here: a valence-shell audit-log entry that *describes* itself as a warra
 
 *Next direction.*
 
-. After NW-2, run echidnabot on valence-shell with axiom tracking, failing on any *new* axiom beyond the registered set (`funext`, `is_empty_dir_dec`, `axStringEqRefl`, `axBits8EqRefl`).
+. After NW-2, run echidnabot on valence-shell with axiom tracking, failing on any *new* axiom beyond the registered set (`is_empty_dir_dec`; `funext` was removed on 2026-11-09, and `axStringEqRefl` and `axBits8EqRefl` on 2026-12-24).
 . Land incremental proof caching (#57), because 6 provers per PR is expensive.
 . Move its directives off A2ML.
 

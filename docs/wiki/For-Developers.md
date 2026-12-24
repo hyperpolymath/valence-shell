@@ -73,8 +73,9 @@ gap is CLOSED — re-verified 2026-07-16 via `Print Assumptions` as *Closed unde
 the global context* under Coq 8.18.0), plus 1 justified classical dependency
 (Coq `is_empty_dir_dec`, a theorem proved with classical logic, not a custom
 axiom). The Agda `funext` postulate was removed 2026-11-09.
-The Idris2 ABI layer is **hole-free** (closed under `--total`) with 2 registered
-primitive-equality axioms gated by CI.
+The Idris2 ABI layer is **hole-free** (closed under `--total`) and has no axiom:
+its two primitive-equality axioms were retired on 2026-12-24, and a CI gate
+rejects any unregistered `believe_me`.
 
 ## Contributing
 

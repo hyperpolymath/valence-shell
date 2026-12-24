@@ -488,8 +488,11 @@ As of *2026-07-01 (issue #151 root)* this layer is fully *proven, not just
 stated*: **0 holes** across the 4 files. `grep -rohE
 '\?[A-Za-z_][A-Za-z0-9_]*' proofs/idris2/src --include='*.idr'` returns 0, and
 the package builds under `--total`, so every function is a total, machine-checked
-proof. The closure added *no new axioms* — the two primitive-eq axioms in
-`Filesystem.Axioms` are the only assumptions.
+proof. The closure added *no new axioms*: the two primitive-eq axioms in
+`Filesystem.Axioms` were then its only assumptions. Both were retired on
+2026-12-24 (route plan OD-68, OD-69), when the model became parametric in its
+name type and its names and file contents became byte lists (`Fin 256`), so
+the layer now rests on no axiom.
 
 [cols="2,4",options="header"]
 |===
