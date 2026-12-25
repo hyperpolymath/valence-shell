@@ -544,7 +544,9 @@ fn mv_and_its_redo_refuse_a_dangling_symlink_destination() {
 }
 
 /// If undo could not read a file's content, redo must refuse to recreate the
-/// file: recreating it empty would silently lose what was in it.
+/// file: recreating it empty would silently lose what was in it. Nothing can
+/// supply the content later, so the entry is dropped (owner ruling OD-73)
+/// rather than kept to block the entries behind it.
 #[test]
 fn redo_refuses_a_file_whose_content_was_not_captured() {
     use vsh::state::RedoData;
@@ -566,7 +568,7 @@ fn redo_refuses_a_file_whose_content_was_not_captured() {
     let err = commands::redo(&mut state, 1, false).expect_err("redo must refuse");
     assert!(err.to_string().contains("could not be read"), "{err}");
     assert!(!f.exists(), "nothing was recreated");
-    assert_eq!(state.get_redo_stack().len(), 1, "the entry is kept");
+    assert!(state.get_redo_stack().is_empty(), "the entry is dropped");
 }
 
 /// `cp` gives the copy the source's mode, for the command and for its redo,
@@ -1171,7 +1173,8 @@ mod laws {
 
     /// File content that undo keeps for redo is bounded. Over the limit, the
     /// undo still happens, redo of that entry fails with the reason, and the
-    /// entry stays on the redo stack.
+    /// entry is dropped: raising the limit afterwards cannot bring back
+    /// content that was not kept (owner ruling OD-73).
     #[test]
     fn content_over_the_capture_limit_is_not_kept_for_redo() {
         let (temp, mut state) = sandbox();
@@ -1190,7 +1193,7 @@ mod laws {
             "the error names the limit and the size: {message}"
         );
         assert!(!new.exists(), "a refused redo creates nothing");
-        assert_eq!(state.get_redo_stack().len(), 1, "the entry is kept");
+        assert!(state.get_redo_stack().is_empty(), "the entry is dropped");
     }
 
     /// The default limit is 10 MiB: exactly 10 MiB is kept for redo and one

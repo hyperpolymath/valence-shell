@@ -339,23 +339,38 @@ fn a_redo_that_fails_keeps_its_entry_to_try_again() {
     assert_eq!(state.history.len(), records + 1);
 }
 
-/// An entry of a kind that can never be redone is dropped when it fails, so
-/// that it does not block the entries behind it.
+/// An entry that can never be redone is dropped when its redo fails, so that
+/// it does not block the entries behind it (owner ruling OD-73). Here undo
+/// could not keep what `touch a` left in the file, because it was over the
+/// capture limit, and nothing can supply it later.
+///
+/// Until #268 the append in the earlier form of this test could never be
+/// redone; since #268 it can, so the entry that cannot be redone is now one
+/// whose content was not captured.
 #[test]
 fn an_entry_that_can_never_be_redone_does_not_block_the_redo_stack() {
     let root = TempDir::new().unwrap();
     let mut state = open(&root);
     commands::touch(&mut state, "a", false).unwrap();
-    let mut appended = Operation::new(OperationType::FileAppended, "a".to_string(), None);
-    appended.undo_data = Some(0u64.to_le_bytes().to_vec());
-    state.record_operation(appended).unwrap();
+    fs::write(root.path().join("a"), "more than two bytes").unwrap();
+    commands::mkdir(&mut state, "d", false).unwrap();
+    state.set_variable(commands::REDO_CAPTURE_LIMIT_VAR, "2");
     commands::undo(&mut state, 2, false).unwrap();
-    assert_eq!(state.get_redo_stack().len(), 2);
+    assert!(!root.path().join("a").exists());
+    assert!(!root.path().join("d").exists());
 
-    // The entries come back oldest first: `touch a`, then the append.
+    // The entries come back oldest first: `touch a`, which fails and is
+    // dropped, then `mkdir d`, which it no longer blocks.
+    let failed = commands::redo(&mut state, 1, false).unwrap_err();
+    assert!(
+        failed.to_string().contains("over the 2 byte limit"),
+        "{failed}"
+    );
+    assert_eq!(state.get_redo_stack().len(), 1, "the entry is dropped");
+    assert!(!root.path().join("a").exists(), "nothing was recreated");
+
     commands::redo(&mut state, 1, false).unwrap();
-    assert!(root.path().join("a").exists());
-    assert!(commands::redo(&mut state, 1, false).is_err());
+    assert!(root.path().join("d").is_dir());
     assert!(state.get_redo_stack().is_empty());
 }
 
@@ -758,45 +773,71 @@ fn redoing_an_unset_of_a_variable_that_is_not_set_records_nothing() {
     assert_eq!(state.history.len(), before);
 }
 
-/// A redo that cannot do the change again (`chmod`, `chown`, a variable
-/// assignment) changes nothing, so it must record nothing. Before, it
-/// recorded a live operation with no data to reverse it, and `undo` then
-/// failed on that record and could not reach the operations before it.
+/// The permission bits of `path`.
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// A redo records its change with what is needed to reverse it, so undo of
+/// the redone change works, and undo then reaches the operations before it.
+///
+/// Before #230, a redo that could not make the change again (`chmod` kept
+/// no record of the mode it set) still recorded a live operation with no
+/// data to reverse it, and `undo` failed on that record and could not reach
+/// the operations before it; #230 made such a redo record nothing. Since
+/// #268, undo keeps the mode for redo, so the redo sets it again and records
+/// that.
 #[cfg(unix)]
 #[test]
-fn a_redo_that_changes_nothing_records_nothing() {
+fn undo_reaches_past_a_redone_mode_change() {
+    use std::os::unix::fs::PermissionsExt;
     let root = TempDir::new().unwrap();
     let mut state = open(&root);
+    let f = root.path().join("f");
     commands::touch(&mut state, "f", false).unwrap();
     commands::touch(&mut state, "g", false).unwrap();
+    // Not left to the umask, which could make it 0600 already.
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
     commands::chmod(&mut state, "600", "f", false).unwrap();
     commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(mode(&f), 0o644);
     let before = state.history.len();
 
     commands::redo(&mut state, 1, false).unwrap();
-    assert_eq!(state.history.len(), before, "nothing was redone");
+    assert_eq!(mode(&f), 0o600, "the mode is set again");
+    assert_eq!(state.history.len(), before + 1, "the redo is recorded");
 
-    // `undo` reaches the newest real change.
+    // Undo reverses the redone change, then reaches the one before it.
+    commands::undo(&mut state, 1, false).unwrap();
+    assert_eq!(mode(&f), 0o644);
     commands::undo(&mut state, 1, false).unwrap();
     assert!(!root.path().join("g").exists());
 }
 
-/// The same inside a transaction: a redo that changed nothing must not
-/// block the rollback of the changes that were made.
+/// The same inside a transaction: the redone change belongs to the
+/// transaction, so the rollback reverses it with the rest and does not stop
+/// on it.
 #[cfg(unix)]
 #[test]
-fn a_redo_that_changes_nothing_does_not_block_a_rollback() {
+fn a_redone_change_is_rolled_back_with_its_transaction() {
+    use std::os::unix::fs::PermissionsExt;
     let root = TempDir::new().unwrap();
     let mut state = open(&root);
+    let f = root.path().join("f");
     commands::touch(&mut state, "f", false).unwrap();
+    fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
     commands::chmod(&mut state, "600", "f", false).unwrap();
     commands::undo(&mut state, 1, false).unwrap();
 
     commands::begin_transaction(&mut state, "t").unwrap();
     commands::redo(&mut state, 1, false).unwrap();
+    assert_eq!(mode(&f), 0o600);
     commands::touch(&mut state, "h", false).unwrap();
     commands::rollback_transaction(&mut state).unwrap();
     assert!(!root.path().join("h").exists());
+    assert_eq!(mode(&f), 0o644, "the redone chmod is rolled back");
 }
 
 /// The redirection is set up before the command runs: `2> err` empties
