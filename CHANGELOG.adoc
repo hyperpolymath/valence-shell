@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Fixed — 2026-12-25 (main's Rust CI, red since #268)
+
+- The Rust CI job failed on every push to `main` from #268 (2026-12-13) on.
+  The format check failed first, so clippy and the tests did not run there;
+  run, they showed two clippy errors and nine failing tests. Each is fixed
+  here (route plan OD-71).
+- `rollback` keeps what redo needs, as `undo` does. A rolled-back
+  transaction could not be redone: "the state to restore was not captured".
+- Redo of `rm` removes only a regular file. It removed a link that had
+  taken the file's place, and refused a directory with advice to use
+  `rmdir`; it now refuses both as not a regular file, and the entry stays
+  to be tried again.
+- Redo of `unset`, for a variable that is no longer set, records nothing,
+  as `unset` does. It recorded an operation, and dropped the export flag
+  without a record.
+- A redo that can never succeed drops its entry, so that the entries
+  behind it can be redone: nothing was captured, the capture was over the
+  limit, the record is malformed, or the kind has no redo. Any other failed
+  redo keeps its entry (OD-73).
+- State protection accepts a FIFO, socket or device as the last entry of a
+  path reached without a link. Undo of `touch f` failed once a FIFO had
+  taken `f`'s place (OD-72). Where a link must be resolved, the refusal
+  stays.
+- `rm` of a file it cannot read says that the file was not deleted.
+
 === Changed — 2026-12-24 (Idris2 proofs: names, bytes, no axioms, the deny rule)
 
 - The Idris2 filesystem model is parametric in its name type: paths,

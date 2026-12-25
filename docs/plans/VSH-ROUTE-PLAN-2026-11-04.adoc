@@ -504,6 +504,55 @@ It is an open obligation until the model has those operations. `ruleNeeded`
 shows that the claim fails without the rule.
 |===
 
+A sixth set, given by selector on 2026-12-25, settles how `main`'s Rust CI,
+red on every push since #268 (2026-12-13), is repaired:
+
+[cols="1,4,5",options="header"]
+|===
+|# |Ruling |Effect
+
+|*OD-71* |*One pull request repairs it, restoring each rule that #268 lost
+inside #268's design* (2026-12-25).
+|Chosen over reverting #268, which would also lose its redo of `chmod`,
+`chown`, writes and appends; over a pull request per rule, each red until the
+last; and over listing the failing tests as known failures, which the test
+rules forbid. #268 took `commands.rs` and `state.rs` from #231 as they were,
+and with them lost the rules #230 had given redo. Each rule comes back with
+the test that failed on `main`. A test of #268's is corrected only where the
+code it tests is right: since #232 a link out of the root is refused by the
+containment before the regular-file check is reached. See
+<<rust-ci-repair-result>>.
+
+|*OD-72* |*State protection accepts a FIFO, socket or device as the last entry
+of a path reached without a link* (2026-12-25).
+|Chosen over refusing every special file, which made undo of `touch f` fail
+once a FIFO had taken `f`'s place, before the capture for redo could refuse
+the FIFO for the right reason; and over accepting special files wherever they
+are, since resolving a link can open the final entry, and opening a FIFO
+waits for a writer. Such an entry cannot be the state directory or an
+ancestor of it, which are directories, nor a private state file or a hard-link
+alias of one, which are regular files: an inode keeps its type. `fstatat`
+opens nothing. Tested both ways in `tests/session_state_tests.rs`.
+
+|*OD-73* |*A redo that can never succeed drops its entry; one that may
+succeed later keeps it* (2026-12-25).
+|Chosen over keeping every failed entry (#268), which leaves an entry that no
+later state can redo in front of the others for the rest of the session; and
+over dropping every failed entry (before #230), which loses a redo that would
+work once its cause is fixed. It can never succeed when what undo had to keep
+was not captured or was over the capture limit, the record is malformed, or
+the kind has no redo. It may succeed later when the path is taken, is not a
+regular file or cannot be read, or a write failed.
+
+|*OD-74* |*The Rust CI job is to run formatting, clippy and the tests even
+after an earlier step fails, and fail at the end; this is queued as upkeep
+for a cheaper model* (2026-12-25).
+|Chosen over doing it in the repair pull request (doctrine 16: CI upkeep does
+not get a top-tier model). On `main` the format check failed first from #268
+on, so clippy and the tests did not run, and their nine failures went unseen
+for twelve days.
+|===
+
 '''''
 
 == 0. Bottom line
@@ -1766,3 +1815,29 @@ its undo and redo refine the model are not proved. The half of the rule for
 targets above the state directory has no model operation to act on yet.
 `StateProtection` (identity model) and `StateGuard` (path model) do not imply
 each other.
+
+[[rust-ci-repair-result]]
+== Repair of `main`'s Rust CI: evidence (2026-12-25)
+
+On `main` at `ef16010`, with the CI's toolchain (stable 1.101.0), the format
+check failed on five hunks of `commands.rs`, clippy failed on two errors (a
+dead `truncate_keeping` and a path-based writer that `clippy.toml` bans), and
+nine tests failed: one unit test and one test each in `redo_roundtrip_tests`,
+`rm_unreadable_tests` and `rm_undo_tests` from #232 and #268, and five in
+`rollback_tests` from #230. The repair (OD-71 to OD-73) makes all of them
+pass. Run locally as the CI runs it: `cargo fmt --check` and
+`cargo clippy --all-targets --all-features -- -D warnings` pass, `cargo test`
+passes 1280 tests with 15 ignored, `ffi/rust` passes 24, and the release
+binary runs. The conformance battery matches bash except the listed known
+failures, and the list has not grown.
+
+Each restored rule was checked with a planted control: without it, the tests
+named for it fail, and the reverted tree was compared with the one tested.
+These are tests, `tested-only` in the ledger's vocabulary. That the Rust redo
+refines the model's redo is not proved.
+
+The run was as root, and some tests take another path as root: they switch
+to `nobody` (`rm_unreadable_tests`, `cd_previous_dir_tests`) or use owners
+that only root can give (`regressions_parsed_path`), and a few round-trip
+scenarios run only as root. The CI runs as an ordinary user, so its run on
+the pull request is the check as one.
