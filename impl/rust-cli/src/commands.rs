@@ -578,8 +578,10 @@ fn apply_rm(state: &ShellState, path: &str) -> Result<Operation> {
             .root_dir()
             .remove_file(&contained)
             .context("rm failed")?;
-        Ok(Operation::new(OperationType::Unlink, path.to_string(), None)
-            .with_undo_data(link_target_bytes(&target)))
+        Ok(
+            Operation::new(OperationType::Unlink, path.to_string(), None)
+                .with_undo_data(link_target_bytes(&target)),
+        )
     } else {
         // The content is kept for undo, with what the file was. A file that
         // cannot be read cannot be restored, so it is not removed.
@@ -1756,9 +1758,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
             {
                 // The file `chmod` itself would change, beneath the root:
                 // through a link inside the root, the file the link names.
-                let contained = state
-                    .contained_abs(&state.resolve_op_path(&op.path))
-                    .ok()?;
+                let contained = state.contained_abs(&state.resolve_op_path(&op.path)).ok()?;
                 let file = crate::in_root::Resolved::open(state.root_dir(), &contained).ok()?;
                 Some(RedoData::Mode(file.mode()))
             }
@@ -1768,9 +1768,7 @@ fn capture_redo_data(state: &ShellState, op: &Operation) -> Option<RedoData> {
         OperationType::Chown => {
             #[cfg(unix)]
             {
-                let contained = state
-                    .contained_abs(&state.resolve_op_path(&op.path))
-                    .ok()?;
+                let contained = state.contained_abs(&state.resolve_op_path(&op.path)).ok()?;
                 let file = crate::in_root::Resolved::open(state.root_dir(), &contained).ok()?;
                 let (uid, gid) = file.owner();
                 Some(RedoData::Owner { uid, gid })
@@ -1920,7 +1918,8 @@ fn reapply(state: &mut ShellState, op: &Operation) -> Result<Operation> {
             };
             #[cfg(unix)]
             {
-                apply_chown(state, &typed(&op.path), |_, _| Ok((uid, gid))).map(|(new_op, _)| new_op)
+                apply_chown(state, &typed(&op.path), |_, _| Ok((uid, gid)))
+                    .map(|(new_op, _)| new_op)
             }
             #[cfg(not(unix))]
             {
@@ -2534,9 +2533,7 @@ pub fn rollback_transaction(state: &mut ShellState) -> Result<()> {
                                 .and_then(|in_root| {
                                     crate::redirection::open_checked_target(root, &in_root, &path)
                                 })
-                                .and_then(|file| {
-                                    Ok(cut_back_to(&file.into_std(), original_size)?)
-                                })
+                                .and_then(|file| Ok(cut_back_to(&file.into_std(), original_size)?))
                                 .context_with_cause("Failed to truncate file")
                         } else {
                             Err(anyhow::anyhow!("Invalid size data in undo_data"))
@@ -4164,7 +4161,11 @@ mod tests {
         let other = temp.path().join("other");
 
         fs::write(&path, b"opened").unwrap();
-        let mut file = crate::fs_pure::open_pure_read_write(&path).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         fs::write(&other, b"renamed over the path").unwrap();
         fs::rename(&other, &path).unwrap();
         let original = replace_through(&mut file, b"new").ok().unwrap();
@@ -4188,7 +4189,11 @@ mod tests {
         let path = temp.path().join("f");
 
         fs::write(&path, b"a longer original").unwrap();
-        let mut file = crate::fs_pure::open_pure_read_write(&path).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         assert_eq!(
             replace_through(&mut file, b"short").ok().unwrap(),
             b"a longer original"

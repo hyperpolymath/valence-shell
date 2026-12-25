@@ -68,16 +68,6 @@ pub fn open_pure(path: &Path) -> io::Result<File> {
     open_noatime(File::options().read(true), 0, path)
 }
 
-/// Open an existing file for reading and writing through one handle, with the
-/// same `O_NOATIME` handling as [`open_pure`] for the reads.
-///
-/// For callers that read a file and then change it: one handle means what
-/// was read and what is changed are the same file, even if the path is
-/// renamed or replaced in between. The file is not created or truncated.
-pub fn open_pure_read_write(path: &Path) -> io::Result<File> {
-    open_noatime(File::options().read(true).write(true), 0, path)
-}
-
 /// Open a regular file for reading without blocking, with the same
 /// `O_NOATIME` handling as [`open_pure`].
 ///
