@@ -183,6 +183,10 @@ jobs:
   gate:
     name: CI gate
     runs-on: ubuntu-latest
+    # The job only reads its `needs` results.
+    timeout-minutes: 5
+    # always(), not !cancelled(): a cancelled run must leave this required
+    # check failed, and GitHub counts a skipped required check as passed.
     if: always()
     needs: [test, lean4]
     permissions: {}
