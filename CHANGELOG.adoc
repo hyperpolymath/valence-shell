@@ -20,6 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A newer push to a pull request cancels the Rust CLI Tests run of the
   commit it replaced. Runs on `main` are never cancelled or held back.
 
+=== Changed — 2026-12-25 (ECHIDNA and workflow-linter runs)
+
+- ECHIDNA Validation and the Workflow Security Linter run once for each
+  push to a pull request's branch. Their push runs are limited to `main`,
+  as Rust CLI Tests' are (route plan OD-75), and a pull request is checked
+  by its pull-request run. A push that matched their paths had started
+  each of them twice (seen on #273's head `7c81602`). Their path lists,
+  ECHIDNA's weekly schedule and its manual dispatch are unchanged.
+- A newer push to a pull request cancels the run of these two workflows
+  for the commit it replaced. Runs on `main` are never cancelled or held
+  back: each has a concurrency group of its own.
+- The `CI gate` job of Rust CLI Tests has a five-minute timeout (Hypatia's
+  `missing_timeout_minutes`). It keeps `if: always()`, so a cancelled run
+  leaves the required check failed rather than skipped.
+
 === Fixed — 2026-12-25 (main's Rust CI, red since #268)
 
 - The Rust CI job failed on every push to `main` from #268 (2026-12-13) on.
