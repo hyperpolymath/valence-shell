@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 use vsh::commands;
@@ -290,5 +290,49 @@ fn redo_refuses_the_private_journal_and_keeps_the_pending_entry() -> anyhow::Res
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    Ok(())
+}
+
+/// A FIFO, socket or device reached without a link is not shell state: it
+/// cannot be the state directory or one of its ancestors (those are
+/// directories), nor a hard-link alias of a private file (those are regular
+/// files, and an inode keeps its type). The check finds this out with
+/// `fstatat`, which opens nothing, so a FIFO is moved, and moved back by
+/// undo, without anything waiting for a writer.
+#[test]
+fn a_special_file_reached_without_a_link_is_not_protected() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = open(root.path())?;
+    nix::unistd::mkfifo(&root.path().join("p"), nix::sys::stat::Mode::S_IRWXU)?;
+
+    commands::mv(&mut state, "p", "q", false)?;
+    assert!(fs::symlink_metadata(root.path().join("q"))?
+        .file_type()
+        .is_fifo());
+    commands::undo(&mut state, 1, false)?;
+    assert!(fs::symlink_metadata(root.path().join("p"))?
+        .file_type()
+        .is_fifo());
+    Ok(())
+}
+
+/// The other side of that rule: where a link has to be resolved, the check
+/// still refuses a special file, because resolving the link can open the
+/// final entry, and an open of a FIFO can wait for a writer.
+#[test]
+fn a_special_file_reached_through_a_link_is_still_refused() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut state = open(root.path())?;
+    nix::unistd::mkfifo(&root.path().join("p"), nix::sys::stat::Mode::S_IRWXU)?;
+    std::os::unix::fs::symlink("p", root.path().join("l"))?;
+
+    let error = commands::mv(&mut state, "l", "m", false)
+        .err()
+        .context("the move through a link to a FIFO must be refused")?;
+    assert!(format!("{error:#}").contains("non-regular"), "{error:#}");
+    assert!(fs::symlink_metadata(root.path().join("l"))?
+        .file_type()
+        .is_symlink());
+    assert!(state.history.is_empty(), "nothing was recorded");
     Ok(())
 }

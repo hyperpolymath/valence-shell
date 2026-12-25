@@ -329,29 +329,6 @@ pub(crate) fn open_checked_target(
     Ok(target)
 }
 
-/// Empty the file at `contained` (beneath the session root `root`) and
-/// return what it held, for redoing a `>` redirection. `shown` is its path,
-/// for the messages.
-///
-/// As for the redirection itself, the file is opened once, checked, read
-/// and then truncated through that one handle, so the bytes returned are
-/// those of the file that was emptied.
-pub(crate) fn truncate_keeping(
-    root: &cap_std::fs::Dir,
-    contained: &Path,
-    shown: &Path,
-) -> Result<Vec<u8>> {
-    let mut target = open_checked_target(root, contained, shown)?;
-    let mut original_content = Vec::new();
-    target
-        .read_to_end(&mut original_content)
-        .with_context(|| format!("Failed to read file for backup: {}", shown.display()))?;
-    target
-        .set_len(0)
-        .with_context(|| format!("Failed to truncate: {}", shown.display()))?;
-    Ok(original_content)
-}
-
 /// The absolute path of the file that `contained` names once the links in
 /// it are followed, checked to be the file that was opened (`opened` is the
 /// open file's metadata).
