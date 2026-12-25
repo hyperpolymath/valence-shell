@@ -85,7 +85,7 @@ jobs:
 
       - name: Run tests
         working-directory: impl/rust-cli
-        run: cargo test --verbose
+        run: cargo test --verbose --no-fail-fast
 
       # The ignored stress suite (tests/stress_tests.rs) gates the build. It was
       # repaired on 2026-11-17 (see docs/audits/2026-11-16-hypatia-remediation.adoc);
@@ -165,7 +165,7 @@ jobs:
 
       - name: Test with features
         working-directory: impl/rust-cli
-        run: cargo test ${{ matrix.features }} --verbose
+        run: cargo test ${{ matrix.features }} --verbose --no-fail-fast
 
   # ============================================================
   # Cross-Compilation Targets
