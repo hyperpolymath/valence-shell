@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4
 
       - name: Install Rust toolchain
+        id: toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
           rustup default stable
@@ -44,31 +45,43 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-cli-test-
 
+      # OD-74: a job stops at its first failing step, and a format failure on
+      # main once hid the clippy errors and test failures behind it. Each check
+      # below runs whatever an earlier one did, provided the toolchain was
+      # installed; any failed step still fails the job.
       - name: Check formatting
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: impl/rust-cli
         run: cargo fmt --check
 
       - name: Run clippy
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: impl/rust-cli
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run all tests (unit + every integration suite + doctests)
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: impl/rust-cli
-        run: cargo test --verbose
+        run: cargo test --verbose --no-fail-fast
 
       - name: Run ffi/rust tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: ffi/rust
-        run: cargo test --verbose
+        run: cargo test --verbose --no-fail-fast
 
       - name: Build release binary
+        id: build
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: impl/rust-cli
         run: cargo build --release
 
       - name: Verify binary works
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: impl/rust-cli
         run: |
           ./target/release/vsh --version
-          echo "mkdir test_ci" | ./target/release/vsh
+          ./target/release/vsh -c 'mkdir test_ci'
+          test -d test_ci
 
   lean4:
     name: Verify Lean 4 Proofs
@@ -148,7 +161,7 @@ jobs:
         run: |
           # Run the full suite once under instrumentation, then emit reports.
           # Measured and surfaced as a regression signal — not a hard gate.
-          cargo llvm-cov --no-report
+          cargo llvm-cov --no-report --no-fail-fast
           cargo llvm-cov report --lcov --output-path lcov.info
           {
             echo '### Coverage — impl/rust-cli'
