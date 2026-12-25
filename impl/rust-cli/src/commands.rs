@@ -4244,29 +4244,58 @@ mod tests {
         );
     }
 
-    /// Undo keeps only regular files for redo. A device that reports no size
-    /// and never ends (here `/dev/zero`, through a link) is refused without
-    /// being read; the bound on the read itself is tested on an endless
-    /// stream in `test_read_within_limit`.
+    /// Undo keeps only regular files for redo, and finds out without reading.
+    /// A FIFO beneath the root is refused at once instead of being waited on
+    /// for a writer. A link that leads out of the root, here to `/dev/zero`
+    /// (a device that reports no size and never ends), is refused by the
+    /// containment, so the device is never opened. The bound on the read
+    /// itself is tested on an endless stream in `test_read_within_limit`.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_capture_redo_data_refuses_what_is_not_a_regular_file() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let state = ShellState::new(temp.path().to_str().unwrap()).unwrap();
-        std::os::unix::fs::symlink("/dev/zero", temp.path().join("f")).unwrap();
+        use std::sync::mpsc::RecvTimeoutError;
 
-        let ops = [
-            Operation::new(OperationType::CreateFile, "f".to_string(), None),
-            Operation::new(OperationType::FileTruncated, "f".to_string(), None),
-            Operation::new(OperationType::FileAppended, "f".to_string(), None)
-                .with_undo_data(8u64.to_le_bytes().to_vec()),
-        ];
-        for op in ops {
-            match capture_redo_data(&state, &op) {
-                Some(RedoData::NotCaptured(reason)) => {
-                    assert!(reason.contains("not a regular file"), "{reason}")
+        let temp = tempfile::TempDir::new().unwrap();
+        nix::unistd::mkfifo(&temp.path().join("p"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", temp.path().join("z")).unwrap();
+        let root = temp.path().to_str().unwrap().to_string();
+
+        // On a thread of its own, so that an open which waits on the FIFO
+        // fails the test instead of hanging the suite.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let state = ShellState::new(&root).unwrap();
+            let mut captured = Vec::new();
+            for path in ["p", "z"] {
+                for op in [
+                    Operation::new(OperationType::CreateFile, path.to_string(), None),
+                    Operation::new(OperationType::FileTruncated, path.to_string(), None),
+                    Operation::new(OperationType::FileAppended, path.to_string(), None)
+                        .with_undo_data(8u64.to_le_bytes().to_vec()),
+                ] {
+                    let data = capture_redo_data(&state, &op);
+                    captured.push((path, op.op_type.to_string(), data));
                 }
-                other => panic!("{}: {other:?}", op.op_type),
+            }
+            let _ = done.send(captured);
+        });
+        let captured = match finished.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(captured) => captured,
+            Err(RecvTimeoutError::Timeout) => panic!("capturing for redo waited on the FIFO"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the capturing thread failed"),
+        };
+
+        for (path, op, data) in captured {
+            let refusal = if path == "p" {
+                "not a regular file"
+            } else {
+                "a path led outside of the filesystem"
+            };
+            match data {
+                Some(RedoData::NotCaptured(reason)) => {
+                    assert!(reason.contains(refusal), "{path} {op}: {reason}")
+                }
+                other => panic!("{path} {op}: {other:?}"),
             }
         }
     }
