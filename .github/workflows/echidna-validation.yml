@@ -2,7 +2,11 @@
 name: ECHIDNA Validation
 
 on:
+  # Push runs only on main. A pull request's commits are checked by its
+  # pull_request run, so a push to its branch starts one run, not two
+  # (the pattern of route plan OD-75).
   push:
+    branches: [main]
     paths:
       - 'proofs/**'
       - 'impl/rust-cli/src/**'
@@ -16,6 +20,14 @@ on:
   schedule:
     - cron: '0 6 * * 1'  # Weekly on Monday at 06:00 UTC
   workflow_dispatch:
+
+# A newer push to a pull request cancels the run of the commit it
+# replaced. Every other run has a group of its own: GitHub keeps one
+# pending run per group and cancels any other, so a shared group could
+# cancel or hold back a run on main (see push-email-notify.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   actions: read
