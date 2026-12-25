@@ -2,7 +2,11 @@
 name: Rust CLI Tests
 
 on:
+  # Push runs only on main. A pull request's commits are tested by its
+  # pull_request run, so a push to its branch starts one run, not two
+  # (route plan OD-75).
   push:
+    branches: [main]
     paths:
       - 'impl/rust-cli/**'
       - 'proofs/lean4/**'
@@ -11,6 +15,14 @@ on:
   # check (owner ruling OD-60), and a filtered-out pull request would
   # wait for it forever.
   pull_request:
+
+# A newer push to a pull request cancels the run of the commit it
+# replaced. Every other run has a group of its own: GitHub keeps one
+# pending run per group and cancels any other, so a shared group could
+# cancel or hold back a run on main (see push-email-notify.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   actions: read
