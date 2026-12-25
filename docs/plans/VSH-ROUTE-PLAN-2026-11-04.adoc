@@ -553,6 +553,25 @@ on, so clippy and the tests did not run, and their nine failures went unseen
 for twelve days.
 |===
 
+A seventh, asked for in chat on 2026-12-25 after the gate on #273 gave up
+waiting for runners:
+
+[cols="1,4,5",options="header"]
+|===
+|# |Ruling |Effect
+
+|*OD-75* |*Rust CLI Tests is not to run twice for one push to a pull
+request's branch* (2026-12-25).
+|Its push trigger had a path filter but no branch filter, so such a push
+started the same jobs twice, once for the push and once for the pull request;
+on #273's head the runner queue then outlasted the gate's 30-minute wait. Push
+runs are now limited to `main`, and the pull-request run, which OD-60 keeps
+unfiltered, tests the pull request. The same change cancels a pull request's
+run when a newer push replaces its commit, keyed on the pull request so that
+no run on `main` is cancelled or held back. That part goes beyond the request
+and awaits the owner's confirmation (#274).
+|===
+
 '''''
 
 == 0. Bottom line

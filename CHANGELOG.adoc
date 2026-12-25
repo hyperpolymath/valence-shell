@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 == [Unreleased]
 
+=== Changed — 2026-12-25 (Rust CI runs)
+
+- Rust CLI Tests runs once for each push to a pull request's branch. Its
+  push runs are limited to `main`, and a pull request is tested by its
+  pull-request run. A push that touched the Rust or Lean trees had started
+  the same jobs twice (route plan OD-75).
+- A newer push to a pull request cancels the Rust CLI Tests run of the
+  commit it replaced. Runs on `main` are never cancelled or held back.
+
 === Fixed — 2026-12-25 (main's Rust CI, red since #268)
 
 - The Rust CI job failed on every push to `main` from #268 (2026-12-13) on.
