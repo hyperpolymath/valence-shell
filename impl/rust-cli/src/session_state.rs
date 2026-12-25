@@ -355,6 +355,22 @@ impl SessionState {
                         }
                         return Ok(true);
                     }
+                    // A FIFO, socket or device as the last entry, reached
+                    // without a link, is not shell state: the state directory
+                    // and its ancestors are directories, a private file is a
+                    // regular file, and an inode keeps its type. `fstatat`
+                    // opened nothing, so nothing waited on a FIFO.
+                    if last
+                        && [
+                            SFlag::S_IFIFO,
+                            SFlag::S_IFSOCK,
+                            SFlag::S_IFCHR,
+                            SFlag::S_IFBLK,
+                        ]
+                        .contains(&kind)
+                    {
+                        return Ok(true);
+                    }
                     bail!("state protection refuses a non-regular filesystem entry");
                 }
                 Err(error) => return Err(error.into()),
