@@ -283,8 +283,8 @@ impl SessionState {
     /// the root capability only when a symbolic link actually occurs.
     #[cfg(unix)]
     fn protect_without_symlinks(&self, root: &Dir, relative: &Path) -> Result<bool> {
-        use nix::fcntl::{openat, AtFlags, OFlag};
-        use nix::sys::stat::{fstatat, Mode, SFlag};
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
         use std::os::fd::AsFd;
         use std::path::Component;
         let mut names = Vec::new();
@@ -333,50 +333,60 @@ impl SessionState {
                 }
                 Err(nix::errno::Errno::ENOENT) => return Ok(true),
                 Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
-                    let stat = fstatat(&directory, *name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-                    let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
-                    if kind == SFlag::S_IFLNK {
-                        return Ok(false);
-                    }
-                    if last && kind == SFlag::S_IFREG {
-                        if stat.st_nlink > 1 {
-                            let file = File::from(openat(
-                                &directory,
-                                *name,
-                                OFlag::O_RDONLY
-                                    | OFlag::O_NOFOLLOW
-                                    | OFlag::O_CLOEXEC
-                                    | OFlag::O_NONBLOCK,
-                                Mode::empty(),
-                            )?);
-                            if self.contains_private_file(identity(&file.metadata()?))? {
-                                bail!("a hard-link alias of private shell state is protected");
-                            }
-                        }
-                        return Ok(true);
-                    }
-                    // A FIFO, socket or device as the last entry, reached
-                    // without a link, is not shell state: the state directory
-                    // and its ancestors are directories, a private file is a
-                    // regular file, and an inode keeps its type. `fstatat`
-                    // opened nothing, so nothing waited on a FIFO.
-                    if last
-                        && [
-                            SFlag::S_IFIFO,
-                            SFlag::S_IFSOCK,
-                            SFlag::S_IFCHR,
-                            SFlag::S_IFBLK,
-                        ]
-                        .contains(&kind)
-                    {
-                        return Ok(true);
-                    }
-                    bail!("state protection refuses a non-regular filesystem entry");
+                    return self.not_a_directory(&directory, name, last);
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         Ok(true)
+    }
+
+    /// The verdict of [`Self::protect_without_symlinks`] on an entry of
+    /// `directory` that it could not open as a directory. `Ok(false)` is a
+    /// symbolic link, for [`Self::protect`] to resolve; `Ok(true)` is an entry
+    /// that is not shell state; an error refuses the path.
+    #[cfg(unix)]
+    fn not_a_directory(
+        &self,
+        directory: &File,
+        name: &std::ffi::OsStr,
+        last: bool,
+    ) -> Result<bool> {
+        use nix::fcntl::{openat, AtFlags, OFlag};
+        use nix::sys::stat::{fstatat, Mode, SFlag};
+        let stat = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+        if kind == SFlag::S_IFLNK {
+            return Ok(false);
+        }
+        if last && kind == SFlag::S_IFREG {
+            if stat.st_nlink > 1 {
+                let file = File::from(openat(
+                    directory,
+                    name,
+                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+                    Mode::empty(),
+                )?);
+                if self.contains_private_file(identity(&file.metadata()?))? {
+                    bail!("a hard-link alias of private shell state is protected");
+                }
+            }
+            return Ok(true);
+        }
+        // A FIFO, socket or device as the last entry, reached without a link,
+        // is not shell state: the state directory and its ancestors are
+        // directories, a private file is a regular file, and an inode keeps
+        // its type. `fstatat` opened nothing, so nothing waited on a FIFO.
+        let special = [
+            SFlag::S_IFIFO,
+            SFlag::S_IFSOCK,
+            SFlag::S_IFCHR,
+            SFlag::S_IFBLK,
+        ];
+        if last && special.contains(&kind) {
+            return Ok(true);
+        }
+        bail!("state protection refuses a non-regular filesystem entry");
     }
 
     #[cfg(unix)]
